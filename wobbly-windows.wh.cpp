@@ -2,7 +2,7 @@
 // @id              wobbly-windows
 // @name            Wobbly Windows
 // @description     The classic Compiz/KDE Plasma style Wobbly Windows effect for Windows 11!
-// @version         0.387
+// @version         0.388
 // @author          lalimatyus
 // @github          https://github.com/lalimatyus
 // @include         dwm.exe
@@ -3973,6 +3973,7 @@ struct Mesh25SourceObservation
     unsigned updates = 0, matchingUpdates = 0;
     unsigned lastUpdateImageId = 0, lastUpdateSourceId = 0, lastUpdateChannelId = 0;
     unsigned registryCount = 0, registryChecked = 0;
+    unsigned modernDraws = 0, legacyDraws = 0, modernCandidates = 0;
     unsigned realizations = 0, selectedRealizations = 0, sourceRealizations = 0;
     long queryResult = E_PENDING;
     unsigned peerAttempts = 0, channelId = 0;
@@ -4018,6 +4019,8 @@ static void LogMesh25CaptureObservation(HWND hwnd, std::uint64_t key)
            sample.lastUpdateImageId, sample.lastUpdateSourceId, sample.lastUpdateChannelId);
     Wh_Log(L"MESH 25H2 CHANNEL REGISTRY: HWND=%p count=%u checked=%u bound=%d", hwnd,
            sample.registryCount, sample.registryChecked, bound);
+    Wh_Log(L"MESH 25H2 DRAW SUMMARY: HWND=%p modern=%u legacy=%u meshCandidates=%u diagnosticOnly=1",
+           hwnd, sample.modernDraws, sample.legacyDraws, sample.modernCandidates);
 }
 
 static unsigned ReadMesh25Unsigned(const void* object, size_t offset, unsigned fallback = 0)
@@ -6623,6 +6626,108 @@ static long __cdecl Mesh25ImageUpdateHook(void* image, void* table, const void* 
     return result;
 }
 
+using Mesh25Draw_t = long(__cdecl*)(void*, const void*, void*);
+Mesh25Draw_t g_mesh25ModernDrawOriginal = nullptr;
+Mesh25Draw_t g_mesh25LegacyDrawOriginal = nullptr;
+void* g_mesh25ModernGeometryVtable = nullptr;
+
+static unsigned ReadMesh25SpanCount(const void* object, size_t offset, size_t stride)
+{
+    const auto first = reinterpret_cast<uintptr_t>(ReadPointerMember(object, offset));
+    const auto last = reinterpret_cast<uintptr_t>(ReadPointerMember(object, offset + sizeof(void*)));
+    if (!first || last < first || (last - first) % stride ||
+        (last - first) / stride > 65536 || !IsReadableMemory(reinterpret_cast<void*>(first), last - first))
+        return 0;
+    return static_cast<unsigned>((last - first) / stride);
+}
+
+static void ObserveMesh25Draw(bool modern, const void* geometry, const void* input)
+{
+    const auto key = g_coreMaterialTargetKey.load(std::memory_order_acquire);
+    if (!key || g_unloading.load(std::memory_order_acquire)) return;
+    unsigned vertices = 0, coordinates = 0, indices = 0;
+    if (modern && ReadPointerMember(geometry, 0) == g_mesh25ModernGeometryVtable)
+    {
+        vertices = ReadMesh25SpanCount(geometry, 0x60, 12);
+        coordinates = ReadMesh25SpanCount(geometry, 0x78, 8);
+        indices = ReadMesh25SpanCount(geometry, 0x90, 4);
+    }
+    const bool candidate = vertices == kCoreMeshVertices && coordinates == kCoreMeshVertices &&
+        indices == kCoreMeshIndices;
+    bool log = false;
+    HWND hwnd = nullptr;
+    AcquireSRWLockExclusive(&g_coreMaterialTargetLock);
+    if (key == g_coreMaterialTargetKey.load(std::memory_order_relaxed))
+    {
+        auto& sample = g_mesh25SourceObservation;
+        auto& count = modern ? sample.modernDraws : sample.legacyDraws;
+        ++count;
+        if (candidate) ++sample.modernCandidates;
+        log = count <= 2 || (candidate && sample.modernCandidates <= 2);
+        hwnd = g_coreMaterialTargetHwnd.load(std::memory_order_relaxed);
+    }
+    ReleaseSRWLockExclusive(&g_coreMaterialTargetLock);
+    if (!log) return;
+    // These are borrowed call arguments. Observing them never authorizes hiding
+    // an original window, retaining a render object or replacing an effect input.
+    void* type = ReadPointerMember(input, 0);
+    Wh_Log(L"MESH 25H2 DRAW SOURCE: HWND=%p path=%s geometry=%p geometryType=%p "
+           L"input=%p inputType=%p inputFunction=%p vertices=%u uv=%u indices=%u "
+           L"meshCandidate=%d diagnosticOnly=1", hwnd, modern ? L"RenderData" : L"GlobalContext",
+           geometry, ReadPointerMember(geometry, 0), input, type, ReadPointerMember(type, 0x10),
+           vertices, coordinates, indices, candidate);
+}
+
+static long __cdecl Mesh25ModernDrawHook(void* builder, const void* geometry, void* effect)
+{
+    ObserveMesh25Draw(true, geometry, effect);
+    return g_mesh25ModernDrawOriginal(builder, geometry, effect);
+}
+
+static long __cdecl Mesh25LegacyDrawHook(void* context, const void* geometry, void* image)
+{
+    ObserveMesh25Draw(false, geometry, image);
+    return g_mesh25LegacyDrawOriginal(context, geometry, image);
+}
+
+static void InitializeMesh25DrawObserver()
+{
+    HMODULE core = GetModuleHandleW(L"dwmcore.dll");
+    const auto* nt = ReadDwmImageHeaders(core);
+    if (!nt || nt->FileHeader.TimeDateStamp != 0x4270570C ||
+        nt->OptionalHeader.SizeOfImage != 0x484000) return;
+    const auto base = reinterpret_cast<uintptr_t>(core);
+    Mesh25Draw_t modern = nullptr, legacy = nullptr;
+    const WindhawkUtils::SYMBOL_HOOK dwmcoreDllDrawObserverHooks[] = {
+        {{L"private: static long __cdecl CRenderData::DrawMesh2D("
+           L"class CDrawListEntryBuilder *,class CMeshGeometry2D const *,class CRenderingEffect *)"},
+         &modern, nullptr, true},
+        {{L"public: virtual long __cdecl CGlobalDrawingContext::DrawMesh2D("
+           L"class CGeometry2D *,class CImageSource *)"}, &legacy, nullptr, true},
+        {{L"const CMeshGeometry2D::`vftable'"}, &g_mesh25ModernGeometryVtable, nullptr, true},
+    };
+    WindhawkUtils::HookSymbols(core, dwmcoreDllDrawObserverHooks, ARRAYSIZE(dwmcoreDllDrawObserverHooks));
+    const auto matches = [base](uintptr_t rva, const auto& bytes)
+    {
+        const auto* code = reinterpret_cast<const BYTE*>(base + rva);
+        return IsReadableMemory(code, sizeof(bytes)) && !std::memcmp(code, bytes, sizeof(bytes));
+    };
+    constexpr BYTE modernPrefix[] = {0x48,0x8B,0xC4,0x55,0x53,0x56,0x57,0x41,0x55,0x41,0x56,0x41,0x57};
+    constexpr BYTE legacyPrefix[] = {0x48,0x8B,0xC4,0x48,0x89,0x58,0x20,0x55,0x56,0x57,0x41,0x54};
+    constexpr BYTE positionSpan[] = {0x48,0x8B,0x4B,0x68,0x48,0x39,0x4B,0x60};
+    constexpr BYTE textureSpan[] = {0x48,0x8B,0x83,0x80,0x00,0x00,0x00,0x48,0x2B,0x43,0x78};
+    constexpr BYTE indexSpan[] = {0x48,0x8D,0xBB,0x90,0x00,0x00,0x00,0x48,0x8B,0x47,0x08};
+    const bool layout = reinterpret_cast<uintptr_t>(g_mesh25ModernGeometryVtable) == base + 0x3341A0 &&
+        matches(0x188ED1, positionSpan) && matches(0x188EED, textureSpan) && matches(0x188EBD, indexSpan);
+    const bool modernReady = layout && reinterpret_cast<uintptr_t>(modern) == base + 0x188E58 &&
+        matches(0x188E58, modernPrefix) &&
+        WindhawkUtils::SetFunctionHook(modern, Mesh25ModernDrawHook, &g_mesh25ModernDrawOriginal);
+    const bool legacyReady = reinterpret_cast<uintptr_t>(legacy) == base + 0x1BA8D0 &&
+        matches(0x1BA8D0, legacyPrefix) &&
+        WindhawkUtils::SetFunctionHook(legacy, Mesh25LegacyDrawHook, &g_mesh25LegacyDrawOriginal);
+    Wh_Log(L"MESH 25H2 DRAW OBSERVER: modern=%d legacy=%d readOnly=1", modernReady, legacyReady);
+}
+
 static bool InitializeMesh25SourceObserver()
 {
     HMODULE core = GetModuleHandleW(L"dwmcore.dll");
@@ -6714,6 +6819,7 @@ static bool InitializeMesh25SourceObserver()
     Wh_Log(L"MESH 25H2 SOURCE OBSERVER: ready=%d client=%08X/%X imageType=%p sourceType=%p channelRegistry=%d",
            ready, dcompHeaders->FileHeader.TimeDateStamp, dcompHeaders->OptionalHeader.SizeOfImage,
            g_mesh25ClientImageVtable, g_mesh25ClientRedirectVtable, g_mesh25ChannelRegistryReady);
+    if (ready) InitializeMesh25DrawObserver();
     return ready;
 }
 
@@ -9457,7 +9563,13 @@ static bool SimulateMeshStep(WobbleMesh& mesh, const WobblySettings& settings, d
         const double stiffness = std::clamp(settings.stiffness / 100.0, 0.01, 1.0);
         const double drag = std::clamp(settings.drag / 100.0, 0.01, 1.0);
         const double moveFactor = std::clamp(settings.moveFactor / 100.0, 0.01, 0.25);
-        constexpr double transitionSpeed = 2.0;
+        // Estimate wobble strength from compliance, movement gain and velocity retention.
+        const double response = moveFactor / stiffness / -std::log(std::min(drag, MAX_VELOCITY_RETENTION));
+        const double weakResponse = (0.10 / 0.15) / -std::log(0.80);
+        const double strongResponse = (0.25 / 0.01) / -std::log(0.97);
+        const double strength = std::clamp(std::log(response / weakResponse) /
+            std::log(strongResponse / weakResponse), 0.0, 1.0);
+        const double transitionSpeed = 1.20 + 0.80 * strength * strength * (3.0 - 2.0 * strength);
         const double baseRate = transitionSpeed * std::clamp(16.56 * std::sqrt(stiffness / 0.06 * 0.10 / moveFactor), 6.0, 80.0);
         // Drag is velocity retention, as in ordinary dragging: higher means less damping.
         const double dampingRatio = std::clamp(std::sqrt(0.06 / stiffness * 0.10 / moveFactor) *
