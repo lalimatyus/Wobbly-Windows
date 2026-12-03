@@ -2,7 +2,7 @@
 // @id              wobbly-windows
 // @name            Wobbly Windows
 // @description     The classic Compiz/KDE Plasma style Wobbly Windows effect for Windows 11!
-// @version         0.388
+// @version         0.389
 // @author          lalimatyus
 // @github          https://github.com/lalimatyus
 // @include         dwm.exe
@@ -3967,6 +3967,19 @@ std::atomic<ULONGLONG> g_coreMaterialTargetEpoch = 0;
 std::atomic<HWND> g_coreMaterialTargetHwnd = nullptr;
 std::atomic<void*> g_coreMaterialSourceRoot = nullptr, g_coreMaterialSourceImage = nullptr, g_coreMaterialSourceTree = nullptr;
 
+// Exact CPU submissions identify our mesh across the modern renderer's namespace.
+struct Mesh25GeometryProof
+{
+    std::uint64_t key = 0;
+    ULONGLONG serial = 0;
+    unsigned width = 0, height = 0;
+    float positions[529 * 3] = {};
+    float texture[529 * 2] = {};
+};
+Mesh25GeometryProof g_mesh25GeometryProofs[8];
+unsigned g_mesh25GeometryProofCount = 0, g_mesh25GeometryProofNext = 0;
+ULONGLONG g_mesh25CaptureSerial = 1;
+
 // Per-source readiness metadata, protected by g_coreMaterialTargetLock.
 struct Mesh25SourceObservation
 {
@@ -3974,6 +3987,8 @@ struct Mesh25SourceObservation
     unsigned lastUpdateImageId = 0, lastUpdateSourceId = 0, lastUpdateChannelId = 0;
     unsigned registryCount = 0, registryChecked = 0;
     unsigned modernDraws = 0, legacyDraws = 0, modernCandidates = 0;
+    unsigned drawBindLogs = 0;
+    ULONGLONG drawBindLogAt = 0;
     unsigned realizations = 0, selectedRealizations = 0, sourceRealizations = 0;
     long queryResult = E_PENDING;
     unsigned peerAttempts = 0, channelId = 0;
@@ -4044,6 +4059,8 @@ static void ClearCoreMaterialTarget()
 {
     AcquireSRWLockExclusive(&g_coreMaterialTargetLock);
     g_coreMaterialTargetKey.store(0, std::memory_order_release);
+    ++g_mesh25CaptureSerial;
+    g_mesh25GeometryProofCount = g_mesh25GeometryProofNext = 0;
     g_mesh25SourceObservation = {};
     g_mesh25ClientReady.store(false, std::memory_order_release);
     g_mesh25ClientChannelId.store(0, std::memory_order_relaxed);
@@ -6199,6 +6216,7 @@ Mesh25GetChannel_t g_mesh25GetChannel = nullptr;
 Mesh25GetResource_t g_mesh25GetResource = nullptr;
 Mesh25ReleaseChannel_t g_mesh25ReleaseChannel = nullptr;
 bool g_mesh25ChannelRegistryReady = false;
+bool g_mesh25ModernSourceReady = false;
 
 struct Mesh25MaterialScope
 {
@@ -6503,7 +6521,7 @@ static void TryBindMesh25CapturePeer(void* currentImage)
 
 static long __cdecl Mesh25ImageRealizeHook(void* image, const void* target, void** bitmap)
 {
-    TryBindMesh25CapturePeer(image);
+    if (!g_mesh25ModernSourceReady) TryBindMesh25CapturePeer(image);
     const auto epoch = g_coreMaterialTargetEpoch.load(std::memory_order_acquire);
     const auto key = g_coreMaterialTargetKey.load(std::memory_order_acquire);
     const bool selected = key && image == g_coreMaterialSourceImage.load(std::memory_order_acquire);
@@ -6577,7 +6595,7 @@ static long __cdecl Mesh25ImageUpdateHook(void* image, void* table, const void* 
         }
         ReleaseSRWLockExclusive(&g_coreMaterialTargetLock);
     }
-    if (!candidate || result < 0 || !table ||
+    if (g_mesh25ModernSourceReady || !candidate || result < 0 || !table ||
         g_coreMaterialSourceImage.load(std::memory_order_acquire)) return result;
     void* channel = ReadPointerMember(image, 0x38);
     const unsigned channelId = g_mesh25ClientChannelId.load(std::memory_order_acquire);
@@ -6678,10 +6696,239 @@ static void ObserveMesh25Draw(bool modern, const void* geometry, const void* inp
            vertices, coordinates, indices, candidate);
 }
 
+void* g_mesh25CommonEffectVtable = nullptr;
+void* g_mesh25BitmapRealizationVtable = nullptr;
+CoreBackdropBitmapSize_t g_mesh25BitmapSize = nullptr;
+using Mesh25MarkDirty_t = void(__cdecl*)(void*);
+Mesh25MarkDirty_t g_mesh25MarkDirty = nullptr;
+
+static ULONGLONG Mesh25SubmissionSerial(std::uint64_t key)
+{
+    AcquireSRWLockShared(&g_coreMaterialTargetLock);
+    const auto serial = key && key == g_coreMaterialTargetKey.load(std::memory_order_relaxed) &&
+        !g_unloading.load(std::memory_order_acquire) ? g_mesh25CaptureSerial : 0;
+    ReleaseSRWLockShared(&g_coreMaterialTargetLock);
+    return serial;
+}
+
+static void PublishMesh25GeometryProof(std::uint64_t key, ULONGLONG serial,
+                                      const NativeMeshPoint3F* positions, const NativeMeshPoint2F* texture,
+                                      unsigned width, unsigned height)
+{
+    if (!key || !serial || !g_mesh25ModernSourceReady) return;
+    static_assert(sizeof(NativeMeshPoint3F) == 12 && sizeof(NativeMeshPoint2F) == 8);
+    AcquireSRWLockExclusive(&g_coreMaterialTargetLock);
+    if (key == g_coreMaterialTargetKey.load(std::memory_order_relaxed) && serial == g_mesh25CaptureSerial &&
+        !g_unloading.load(std::memory_order_acquire))
+    {
+        auto& proof = g_mesh25GeometryProofs[g_mesh25GeometryProofNext];
+        proof.key = key;
+        proof.serial = serial;
+        proof.width = width;
+        proof.height = height;
+        std::memcpy(proof.positions, positions, sizeof(proof.positions));
+        std::memcpy(proof.texture, texture, sizeof(proof.texture));
+        g_mesh25GeometryProofNext = (g_mesh25GeometryProofNext + 1) % ARRAYSIZE(g_mesh25GeometryProofs);
+        g_mesh25GeometryProofCount = std::min<unsigned>(g_mesh25GeometryProofCount + 1, ARRAYSIZE(g_mesh25GeometryProofs));
+    }
+    ReleaseSRWLockExclusive(&g_coreMaterialTargetLock);
+}
+
+static bool MatchMesh25GeometryProof(const void* geometry, std::uint64_t key, ULONGLONG serial,
+                                     CoreBackdropSizeU& size)
+{
+    if (ReadPointerMember(geometry, 0) != g_mesh25ModernGeometryVtable ||
+        ReadMesh25SpanCount(geometry, 0x60, 12) != kCoreMeshVertices ||
+        ReadMesh25SpanCount(geometry, 0x78, 8) != kCoreMeshVertices ||
+        ReadMesh25SpanCount(geometry, 0x90, 4) != kCoreMeshIndices) return false;
+    const void* positions = ReadPointerMember(geometry, 0x60);
+    const void* texture = ReadPointerMember(geometry, 0x78);
+    const auto* indices = static_cast<const unsigned*>(ReadPointerMember(geometry, 0x90));
+    unsigned offset = 0;
+    for (unsigned y = 0; y + 1 < kCoreMeshSide; ++y)
+        for (unsigned x = 0; x + 1 < kCoreMeshSide; ++x)
+        {
+            const unsigned a = y * kCoreMeshSide + x, b = a + 1, c = a + kCoreMeshSide, d = c + 1;
+            for (unsigned expected : {a, c, b, b, c, d}) if (indices[offset++] != expected) return false;
+        }
+    bool matched = false;
+    AcquireSRWLockShared(&g_coreMaterialTargetLock);
+    if (key == g_coreMaterialTargetKey.load(std::memory_order_relaxed) && serial == g_mesh25CaptureSerial)
+        for (unsigned i = 0; i < g_mesh25GeometryProofCount; ++i)
+        {
+            const auto& proof = g_mesh25GeometryProofs[(g_mesh25GeometryProofNext +
+                ARRAYSIZE(g_mesh25GeometryProofs) - 1 - i) % ARRAYSIZE(g_mesh25GeometryProofs)];
+            if (proof.key == key && proof.serial == serial &&
+                !std::memcmp(proof.positions, positions, sizeof(proof.positions)) &&
+                !std::memcmp(proof.texture, texture, sizeof(proof.texture)))
+            {
+                size = {proof.width, proof.height};
+                matched = true;
+                break;
+            }
+        }
+    ReleaseSRWLockShared(&g_coreMaterialTargetLock);
+    return matched;
+}
+
+struct Mesh25DrawCapture
+{
+    IUnknown* image = nullptr;
+    void* root = nullptr;
+    std::uint64_t key = 0;
+    ULONGLONG epoch = 0;
+    bool changed = false;
+    const wchar_t* stage = L"Geometry";
+    std::uint64_t proofKey = 0;
+    ULONGLONG serial = 0;
+    CoreBackdropSizeU expected = {}, actual = {};
+    void* resourceType = nullptr;
+    void* realizationType = nullptr;
+    ~Mesh25DrawCapture() { if (image) image->Release(); }
+};
+
+static void* Mesh25ImageFromBitmapInterface(void* pointer, size_t offset, const void* type)
+{
+    if (ReadPointerMember(pointer, 0) != type || reinterpret_cast<uintptr_t>(pointer) < offset) return nullptr;
+    void* image = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(pointer) - offset);
+    return ReadPointerMember(image, 0) == g_mesh25CachedResourceVtable &&
+        ReadPointerMember(image, 0x48) == g_mesh25CachedImageVtable &&
+        ReadPointerMember(image, 0x50) == g_mesh25BitmapRealizationVtable ? image : nullptr;
+}
+
+static void BindMesh25DrawCapture(const void* geometry, const void* effect, Mesh25DrawCapture& capture)
+{
+    if (!g_mesh25ModernSourceReady || g_unloading.load(std::memory_order_acquire)) return;
+    const auto key = g_coreMaterialTargetKey.load(std::memory_order_acquire);
+    const auto serial = Mesh25SubmissionSerial(key);
+    capture.proofKey = key;
+    capture.serial = serial;
+    CoreBackdropSizeU expected = {};
+    if (!serial || !MatchMesh25GeometryProof(geometry, key, serial, expected)) return;
+    capture.expected = expected;
+    capture.stage = L"EffectType";
+    if (ReadPointerMember(effect, 0) != g_mesh25CommonEffectVtable) return;
+    // GetBitmap(0) is this exact embedded CDrawListBitmap, as proved by the native getter.
+    const auto* bitmap = static_cast<const BYTE*>(effect) + 0x10;
+    void* resource = ReadPointerMember(bitmap, 0);
+    void* realization = ReadPointerMember(bitmap, 8);
+    capture.resourceType = ReadPointerMember(resource, 0);
+    capture.realizationType = ReadPointerMember(realization, 0);
+    void* fromResource = Mesh25ImageFromBitmapInterface(resource, 0x48, g_mesh25CachedImageVtable);
+    void* fromRealization = Mesh25ImageFromBitmapInterface(realization, 0x50, g_mesh25BitmapRealizationVtable);
+    capture.stage = L"BitmapType";
+    if (!realization || (!fromResource && !fromRealization) ||
+        (fromResource && fromRealization && fromResource != fromRealization)) return;
+    void* image = fromResource ? fromResource : fromRealization;
+    capture.stage = L"BitmapSize";
+    auto& size = capture.actual;
+    if (g_mesh25BitmapSize(bitmap, &size) != &size || !size.width || !size.height ||
+        size.width != expected.width || size.height != expected.height) return;
+    void* source = ReadPointerMember(image, 0x88);
+    if (!source || !ReadPointerMember(source, 0)) { capture.stage = L"SourceRoot"; return; }
+    capture.image = static_cast<IUnknown*>(image);
+    capture.image->AddRef();
+    auto* retainedImage = static_cast<IUnknown*>(image);
+    auto* retainedSource = static_cast<IUnknown*>(source);
+    retainedImage->AddRef();
+    retainedSource->AddRef();
+    IUnknown* retiredImage = nullptr;
+    IUnknown* retiredSource = nullptr;
+    AcquireSRWLockExclusive(&g_coreMaterialTargetLock);
+    if (key == g_coreMaterialTargetKey.load(std::memory_order_relaxed) && serial == g_mesh25CaptureSerial &&
+        g_mesh25ClientReady.load(std::memory_order_relaxed) && !g_unloading.load(std::memory_order_acquire))
+    {
+        if (image != g_coreMaterialSourceImage.load(std::memory_order_relaxed) ||
+            source != g_coreMaterialSourceRoot.load(std::memory_order_relaxed))
+        {
+            retiredImage = std::exchange(g_mesh25ServerImage, retainedImage);
+            retiredSource = std::exchange(g_mesh25ServerSource, retainedSource);
+            retainedImage = retainedSource = nullptr;
+            g_coreMaterialReadyKey.store(0, std::memory_order_release);
+            g_coreMaterialTargetEpoch.fetch_add(1, std::memory_order_release);
+            g_coreMaterialSourceRoot.store(source, std::memory_order_release);
+            g_coreMaterialSourceImage.store(image, std::memory_order_release);
+            capture.changed = true;
+        }
+        capture.key = key;
+        capture.epoch = g_coreMaterialTargetEpoch.load(std::memory_order_relaxed);
+        capture.root = source;
+        capture.stage = L"Bound";
+    }
+    ReleaseSRWLockExclusive(&g_coreMaterialTargetLock);
+    if (retainedSource) retainedSource->Release();
+    if (retainedImage) retainedImage->Release();
+    if (retiredSource) retiredSource->Release();
+    if (retiredImage) retiredImage->Release();
+    if (capture.changed)
+    {
+        Wh_Log(L"MESH 25H2 CAPTURE PEER: HWND=%p image=%p source=%p identity=submitted-geometry-and-native-bitmap",
+               g_coreMaterialTargetHwnd.load(std::memory_order_acquire), image, source);
+        // The first native texture may have been realized before its source was known.
+        if (IsMesh25MaterialCurrent({image, nullptr, nullptr, capture.epoch, key}))
+            g_mesh25MarkDirty(image);
+    }
+}
+
+static void CompleteMesh25DrawCapture(const Mesh25DrawCapture& capture, long result)
+{
+    if (!capture.proofKey || !capture.serial || !capture.expected.width) return;
+    const bool valid = capture.key && capture.image && result >= 0 &&
+        ReadPointerMember(capture.image, 0x88) == capture.root;
+    if (valid) return;
+    bool changed = false;
+    AcquireSRWLockExclusive(&g_coreMaterialTargetLock);
+    if (capture.proofKey == g_coreMaterialTargetKey.load(std::memory_order_relaxed) &&
+        capture.serial == g_mesh25CaptureSerial &&
+        (!capture.key || capture.epoch == g_coreMaterialTargetEpoch.load(std::memory_order_relaxed)) &&
+        !g_unloading.load(std::memory_order_acquire))
+        changed = g_coreMaterialReadyKey.exchange(0, std::memory_order_acq_rel) != 0;
+    ReleaseSRWLockExclusive(&g_coreMaterialTargetLock);
+    if (changed)
+    {
+        Wh_Log(L"MESH 25H2 CAPTURE READY: HWND=%p ready=0 source=modern-draw",
+               g_coreMaterialTargetHwnd.load(std::memory_order_acquire));
+        RequestDwmScenePass();
+    }
+    // Queueing a draw cannot prove a valid texture. Only ImageRealize publishes readiness.
+}
+
+static void LogMesh25DrawCapture(const Mesh25DrawCapture& capture, long result)
+{
+    if (!capture.proofKey || !capture.serial) return;
+    const auto now = GetTickCount64();
+    bool log = false;
+    HWND hwnd = nullptr;
+    unsigned proofs = 0;
+    AcquireSRWLockExclusive(&g_coreMaterialTargetLock);
+    auto& sample = g_mesh25SourceObservation;
+    if (capture.proofKey == g_coreMaterialTargetKey.load(std::memory_order_relaxed) &&
+        capture.serial == g_mesh25CaptureSerial && !g_unloading.load(std::memory_order_acquire) &&
+        sample.drawBindLogs < 4 && (!sample.drawBindLogs || now - sample.drawBindLogAt >= 1000))
+    {
+        ++sample.drawBindLogs;
+        sample.drawBindLogAt = now;
+        hwnd = g_coreMaterialTargetHwnd.load(std::memory_order_relaxed);
+        proofs = g_mesh25GeometryProofCount;
+        log = true;
+    }
+    ReleaseSRWLockExclusive(&g_coreMaterialTargetLock);
+    if (log) Wh_Log(L"MESH 25H2 DRAW BIND: HWND=%p stage=%s result=0x%08X proofs=%u "
+                   L"expected=%ux%u actual=%ux%u bitmapResourceType=%p bitmapRealizationType=%p",
+                   hwnd, capture.stage, static_cast<unsigned>(result), proofs,
+                   capture.expected.width, capture.expected.height, capture.actual.width, capture.actual.height,
+                   capture.resourceType, capture.realizationType);
+}
+
 static long __cdecl Mesh25ModernDrawHook(void* builder, const void* geometry, void* effect)
 {
     ObserveMesh25Draw(true, geometry, effect);
-    return g_mesh25ModernDrawOriginal(builder, geometry, effect);
+    Mesh25DrawCapture capture;
+    BindMesh25DrawCapture(geometry, effect, capture);
+    const long result = g_mesh25ModernDrawOriginal(builder, geometry, effect);
+    CompleteMesh25DrawCapture(capture, result);
+    LogMesh25DrawCapture(capture, result);
+    return result;
 }
 
 static long __cdecl Mesh25LegacyDrawHook(void* context, const void* geometry, void* image)
@@ -6698,6 +6945,7 @@ static void InitializeMesh25DrawObserver()
         nt->OptionalHeader.SizeOfImage != 0x484000) return;
     const auto base = reinterpret_cast<uintptr_t>(core);
     Mesh25Draw_t modern = nullptr, legacy = nullptr;
+    void* bitmapGetter = nullptr;
     const WindhawkUtils::SYMBOL_HOOK dwmcoreDllDrawObserverHooks[] = {
         {{L"private: static long __cdecl CRenderData::DrawMesh2D("
            L"class CDrawListEntryBuilder *,class CMeshGeometry2D const *,class CRenderingEffect *)"},
@@ -6705,6 +6953,15 @@ static void InitializeMesh25DrawObserver()
         {{L"public: virtual long __cdecl CGlobalDrawingContext::DrawMesh2D("
            L"class CGeometry2D *,class CImageSource *)"}, &legacy, nullptr, true},
         {{L"const CMeshGeometry2D::`vftable'"}, &g_mesh25ModernGeometryVtable, nullptr, true},
+        {{L"const CCommonRenderingEffect::`vftable'"}, &g_mesh25CommonEffectVtable, nullptr, true},
+        {{L"const CCachedVisualImage::`vftable'{for `IBitmapRealization'}",
+          L"const CBackdropVisualImage::`vftable'{for `IBitmapRealization'}"}, &g_mesh25BitmapRealizationVtable, nullptr, true},
+        {{L"public: virtual class CDrawListBitmap const & __cdecl CCommonRenderingEffect::GetBitmap(unsigned int)const",
+          L"public: virtual class CDrawListBitmap const & __cdecl CCommonRenderingEffect::GetBitmap(unsigned int)const "},
+         &bitmapGetter, nullptr, true},
+        {{L"public: struct D2D_SIZE_U __cdecl CDrawListBitmap::GetSize(void)const",
+          L"public: struct D2D_SIZE_U __cdecl CDrawListBitmap::GetSize(void)const "}, &g_mesh25BitmapSize, nullptr, true},
+        {{L"public: void __cdecl CCachedVisualImage::MarkAllTargetsDirty(void)"}, &g_mesh25MarkDirty, nullptr, true},
     };
     WindhawkUtils::HookSymbols(core, dwmcoreDllDrawObserverHooks, ARRAYSIZE(dwmcoreDllDrawObserverHooks));
     const auto matches = [base](uintptr_t rva, const auto& bytes)
@@ -6725,7 +6982,19 @@ static void InitializeMesh25DrawObserver()
     const bool legacyReady = reinterpret_cast<uintptr_t>(legacy) == base + 0x1BA8D0 &&
         matches(0x1BA8D0, legacyPrefix) &&
         WindhawkUtils::SetFunctionHook(legacy, Mesh25LegacyDrawHook, &g_mesh25LegacyDrawOriginal);
-    Wh_Log(L"MESH 25H2 DRAW OBSERVER: modern=%d legacy=%d readOnly=1", modernReady, legacyReady);
+    constexpr BYTE getter[] = {0x8B,0xC2,0x48,0x8D,0x04,0x40,0x48,0x8D,0x40,0x02,0x48,0x8D,0x04,0xC1,0xC3};
+    constexpr BYTE realizationField[] = {0x48,0x89,0x41,0x50};
+    constexpr BYTE bitmapSize[] = {0x40,0x53,0x48,0x83,0xEC,0x20,0x48,0x8B,0x49,0x08};
+    constexpr BYTE dirtyEntry[] = {0x48,0x89,0x5C,0x24,0x10,0x48,0x89,0x74,0x24,0x18};
+    g_mesh25ModernSourceReady = modernReady &&
+        reinterpret_cast<uintptr_t>(g_mesh25CommonEffectVtable) == base + 0x32DDE0 &&
+        reinterpret_cast<uintptr_t>(g_mesh25BitmapRealizationVtable) == base + 0x3295B8 &&
+        reinterpret_cast<uintptr_t>(bitmapGetter) == base + 0x14F5A0 && matches(0x14F5A0, getter) &&
+        matches(0x10B667, realizationField) &&
+        reinterpret_cast<uintptr_t>(g_mesh25BitmapSize) == base + 0x1AD620 && matches(0x1AD620, bitmapSize) &&
+        reinterpret_cast<uintptr_t>(g_mesh25MarkDirty) == base + 0x1066C4 && matches(0x1066C4, dirtyEntry);
+    Wh_Log(L"MESH 25H2 DRAW OBSERVER: modern=%d legacy=%d sourceBinding=%d exactGeometry=1",
+           modernReady, legacyReady, g_mesh25ModernSourceReady);
 }
 
 static bool InitializeMesh25SourceObserver()
@@ -7675,7 +7944,7 @@ static_assert(NATIVE_MESH_SIDE == kCoreMeshSide && NATIVE_MESH_VERTEX_COUNT == k
 
 static long UploadNativeMeshVertices(void* mesh, bool floatCoordinates,
                                     const Vec2 (&control)[GRID_POINT_COUNT],
-                                    int width, int height, int padding)
+                                    int width, int height, int padding, std::uint64_t captureKey = 0)
 {
     NativeMeshPoint3F positions[NATIVE_MESH_VERTEX_COUNT];
     NativeMeshPoint2D coordinates[NATIVE_MESH_VERTEX_COUNT];
@@ -7688,8 +7957,12 @@ static long UploadNativeMeshVertices(void* mesh, bool floatCoordinates,
         for (unsigned i = 0; i < ARRAYSIZE(texture); ++i)
             texture[i] = {static_cast<float>(coordinates[i].x),
                           static_cast<float>(coordinates[i].y)};
-        return g_nativeMeshUpdateMeshFloat(mesh, 0, positions, texture,
+        const auto serial = Mesh25SubmissionSerial(captureKey);
+        const long result = g_nativeMeshUpdateMeshFloat(mesh, 0, positions, texture,
             NATIVE_MESH_VERTEX_COUNT, kNativeMeshIndices.data(), NATIVE_MESH_INDEX_COUNT);
+        if (result >= 0) PublishMesh25GeometryProof(captureKey, serial, positions, texture,
+            width + 2 * padding, height + 2 * padding);
+        return result;
     }
     if (!g_nativeMeshUpdateMesh) return E_NOTIMPL;
     return g_nativeMeshUpdateMesh(mesh, 0, positions, coordinates,
@@ -7697,7 +7970,7 @@ static long UploadNativeMeshVertices(void* mesh, bool floatCoordinates,
 }
 
 static long InitializeNativeMeshVertices(void* mesh, bool floatCoordinates, int width,
-                                         int height, int padding)
+                                         int height, int padding, std::uint64_t captureKey = 0)
 {
     Vec2 control[GRID_POINT_COUNT] = {};
     for (unsigned y = 0; y < GRID_HEIGHT; ++y)
@@ -7705,7 +7978,7 @@ static long InitializeNativeMeshVertices(void* mesh, bool floatCoordinates, int 
             control[y * GRID_WIDTH + x] = {
                 static_cast<double>(width) * x / (GRID_WIDTH - 1),
                 static_cast<double>(height) * y / (GRID_HEIGHT - 1)};
-    return UploadNativeMeshVertices(mesh, floatCoordinates, control, width, height, padding);
+    return UploadNativeMeshVertices(mesh, floatCoordinates, control, width, height, padding, captureKey);
 }
 
 static void UpdateNativeVertexMesh(NativeMeshState& state, const RECT* sourceBounds)
@@ -7781,7 +8054,7 @@ static void UpdateNativeVertexMesh(NativeMeshState& state, const RECT* sourceBou
                       (point.basePosition.y + dy) * scaleY + windowOffset.y};
     }
     const long result = UploadNativeMeshVertices(state.mesh, state.uses25H2Capture,
-        control, state.width, state.height, state.sourcePadding);
+        control, state.width, state.height, state.sourcePadding, state.uses25H2Capture ? state.materialKey : 0);
     if (result < 0)
     {
         Wh_Log(L"NATIVE VERTEX MESH UPDATE FAILED: HWND=%p result=0x%08X",
@@ -8542,7 +8815,7 @@ static void CreateMesh25Source(HWND hwnd, ULONGLONG generation, void* windowData
     if (result >= 0)
     {
         stage = L"UpdateMesh";
-        result = InitializeNativeMeshVertices(pending.mesh, true, width, height, padding);
+        result = InitializeNativeMeshVertices(pending.mesh, true, width, height, padding, pending.materialKey);
     }
     if (result >= 0)
     {
