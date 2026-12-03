@@ -2,7 +2,7 @@
 // @id              wobbly-windows
 // @name            Wobbly Windows
 // @description     The classic Compiz/KDE Plasma style Wobbly Windows effect for Windows 11!
-// @version         0.386
+// @version         0.387
 // @author          lalimatyus
 // @github          https://github.com/lalimatyus
 // @include         dwm.exe
@@ -3972,6 +3972,7 @@ struct Mesh25SourceObservation
 {
     unsigned updates = 0, matchingUpdates = 0;
     unsigned lastUpdateImageId = 0, lastUpdateSourceId = 0, lastUpdateChannelId = 0;
+    unsigned registryCount = 0, registryChecked = 0;
     unsigned realizations = 0, selectedRealizations = 0, sourceRealizations = 0;
     long queryResult = E_PENDING;
     unsigned peerAttempts = 0, channelId = 0;
@@ -4015,6 +4016,8 @@ static void LogMesh25CaptureObservation(HWND hwnd, std::uint64_t key)
     Wh_Log(L"MESH 25H2 UPDATE TRACE: HWND=%p updates=%u matching=%u lastImageId=%u "
            L"lastSourceId=%u nativeChannel=%u", hwnd, sample.updates, sample.matchingUpdates,
            sample.lastUpdateImageId, sample.lastUpdateSourceId, sample.lastUpdateChannelId);
+    Wh_Log(L"MESH 25H2 CHANNEL REGISTRY: HWND=%p count=%u checked=%u bound=%d", hwnd,
+           sample.registryCount, sample.registryChecked, bound);
 }
 
 static unsigned ReadMesh25Unsigned(const void* object, size_t offset, unsigned fallback = 0)
@@ -6192,6 +6195,7 @@ using Mesh25ReleaseChannel_t = void(__cdecl*)(void**);
 Mesh25GetChannel_t g_mesh25GetChannel = nullptr;
 Mesh25GetResource_t g_mesh25GetResource = nullptr;
 Mesh25ReleaseChannel_t g_mesh25ReleaseChannel = nullptr;
+bool g_mesh25ChannelRegistryReady = false;
 
 struct Mesh25MaterialScope
 {
@@ -6334,6 +6338,7 @@ static void TryBindMesh25CapturePeer(void* currentImage)
     unsigned tableCount = 0, tableStride = 0, nativeOwnerId = 0;
     bool typed = false;
     unsigned actualChannelId = ~0U;
+    unsigned registryCount = 0, registryChecked = 0;
     if (status >= 0 && ReadPointerMember(owned.channel, 0) == g_mesh25ChannelContextVtable &&
         IsReadableMemory(static_cast<const BYTE*>(owned.channel) + 0x18, sizeof(actualChannelId)))
     {
@@ -6353,9 +6358,11 @@ static void TryBindMesh25CapturePeer(void* currentImage)
             rawSourceVtable = ReadPointerMember(source ? source :
                 g_mesh25GetResource(table, static_cast<unsigned>(key >> 32), 0x85), 0);
             stage = L"ResourceTypes";
-            typed = ReadPointerMember(image, 0) == g_mesh25CachedResourceVtable &&
+            typed = nativeOwnerId == GetCurrentProcessId() &&
+                ReadPointerMember(image, 0) == g_mesh25CachedResourceVtable &&
                 ReadPointerMember(image, 0x48) == g_mesh25CachedImageVtable &&
-                ReadPointerMember(source, 0) == g_mesh25RedirectResourceVtable;
+                ReadPointerMember(image, 0x38) == owned.channel && source &&
+                (ReadPointerMember(source, 0) == g_mesh25RedirectResourceVtable || g_mesh25ChannelRegistryReady);
             if (typed)
             {
                 stage = L"SourceUpdate";
@@ -6371,6 +6378,83 @@ static void TryBindMesh25CapturePeer(void* currentImage)
             }
         }
     }
+    // A client provider's handle need not select the same server resource namespace.
+    // Enumerate only native registry entries, with a retained context for every lookup.
+    if (!typed && g_mesh25ChannelRegistryReady && composition)
+    {
+        const unsigned count = registryCount = ReadMesh25Unsigned(composition, 0x388);
+        const void* entries = ReadPointerMember(composition, 0x370);
+        if (count && count <= 256 && entries && IsReadableMemory(entries, count * sizeof(void*)))
+        {
+            void* chosenChannel = nullptr;
+            void* chosenImage = nullptr;
+            void* chosenSource = nullptr;
+            unsigned chosenId = 0;
+            bool ambiguous = false;
+            for (unsigned id = 0; id < count; ++id)
+            {
+                if (!ReadPointerMember(entries, id * sizeof(void*))) continue;
+                ++registryChecked;
+                void* candidate = nullptr;
+                const long lookup = g_mesh25GetChannel(composition, id, &candidate);
+                if (lookup < 0 || !candidate)
+                {
+                    if (candidate) g_mesh25ReleaseChannel(&candidate);
+                    continue;
+                }
+                void* candidateTable = ReadPointerMember(candidate, 0x30);
+                const bool ownChannel = ReadPointerMember(candidate, 0) == g_mesh25ChannelContextVtable &&
+                    ReadMesh25Unsigned(candidate, 0x18, ~0U) == id &&
+                    ReadMesh25Unsigned(candidate, 0x1C) == GetCurrentProcessId() && candidateTable;
+                void* candidateImage = ownChannel ?
+                    g_mesh25GetResource(candidateTable, static_cast<unsigned>(key), 0x12) : nullptr;
+                void* candidateSource = ownChannel ?
+                    g_mesh25GetResource(candidateTable, static_cast<unsigned>(key >> 32), 0xB4) : nullptr;
+                const bool exact = candidateImage && candidateSource &&
+                    ReadPointerMember(candidateImage, 0) == g_mesh25CachedResourceVtable &&
+                    ReadPointerMember(candidateImage, 0x48) == g_mesh25CachedImageVtable &&
+                    ReadPointerMember(candidateImage, 0x38) == candidate &&
+                    ReadPointerMember(candidateImage, 0x88) == candidateSource;
+                if (exact && chosenImage && (candidateImage != chosenImage || candidateSource != chosenSource))
+                    ambiguous = true;
+                if (exact && !chosenChannel)
+                {
+                    chosenChannel = candidate;
+                    chosenImage = candidateImage;
+                    chosenSource = candidateSource;
+                    chosenId = id;
+                    candidate = nullptr;
+                }
+                if (candidate) g_mesh25ReleaseChannel(&candidate);
+                if (ambiguous) break;
+            }
+            if (chosenChannel && !ambiguous)
+            {
+                if (owned.channel) g_mesh25ReleaseChannel(&owned.channel);
+                owned.channel = chosenChannel;
+                chosenChannel = nullptr;
+                image = chosenImage;
+                source = chosenSource;
+                actualChannelId = chosenId;
+                nativeOwnerId = GetCurrentProcessId();
+                void* selectedTable = ReadPointerMember(owned.channel, 0x30);
+                tableCount = ReadMesh25Unsigned(selectedTable, 0x1C);
+                tableStride = ReadMesh25Unsigned(selectedTable, 0x18);
+                rawImageVtable = ReadPointerMember(image, 0);
+                rawSourceVtable = ReadPointerMember(source, 0);
+                owned.image = static_cast<IUnknown*>(image);
+                owned.source = static_cast<IUnknown*>(source);
+                owned.image->AddRef();
+                owned.source->AddRef();
+                status = S_OK;
+                typed = true;
+                stage = L"BoundNativeChannelRegistry";
+            }
+            else if (ambiguous) stage = L"AmbiguousNativeChannels";
+            else stage = L"NativeChannelRegistry";
+            if (chosenChannel) g_mesh25ReleaseChannel(&chosenChannel);
+        }
+    }
     bool bound = false;
     AcquireSRWLockExclusive(&g_coreMaterialTargetLock);
     if (key == g_coreMaterialTargetKey.load(std::memory_order_relaxed) &&
@@ -6381,6 +6465,8 @@ static void TryBindMesh25CapturePeer(void* currentImage)
         !g_unloading.load(std::memory_order_acquire))
     {
         auto& sample = g_mesh25SourceObservation;
+        sample.registryCount = registryCount;
+        sample.registryChecked = registryChecked;
         ++sample.peerAttempts;
         sample.peerStage = stage;
         sample.queryResult = status < 0 ? status : (typed ? S_OK : E_PENDING);
@@ -6407,9 +6493,9 @@ static void TryBindMesh25CapturePeer(void* currentImage)
     }
     ReleaseSRWLockExclusive(&g_coreMaterialTargetLock);
     if (bound)
-        Wh_Log(L"MESH 25H2 CAPTURE PEER: HWND=%p channel=%u image=%p source=%p "
-               L"identity=channel-and-resource-handles",
-               g_coreMaterialTargetHwnd.load(std::memory_order_acquire), channelId, image, source);
+        Wh_Log(L"MESH 25H2 CAPTURE PEER: HWND=%p clientChannel=%u nativeChannel=%u image=%p source=%p "
+               L"identity=typed-channel-resource-pair",
+               g_coreMaterialTargetHwnd.load(std::memory_order_acquire), channelId, actualChannelId, image, source);
 }
 
 static long __cdecl Mesh25ImageRealizeHook(void* image, const void* target, void** bitmap)
@@ -6619,9 +6705,15 @@ static bool InitializeMesh25SourceObserver()
         reinterpret_cast<uintptr_t>(update) == base + Mesh25CoreRva(0x1FA5E0) &&
         WindhawkUtils::SetFunctionHook(update, Mesh25ImageUpdateHook, &g_mesh25ImageUpdateOriginal) &&
         WindhawkUtils::SetFunctionHook(realize, Mesh25ImageRealizeHook, &g_mesh25ImageRealizeOriginal);
-    Wh_Log(L"MESH 25H2 SOURCE OBSERVER: ready=%d client=%08X/%X imageType=%p sourceType=%p",
+    constexpr BYTE channelCount[] = {0x3B,0x91,0x88,0x03,0x00,0x00};
+    constexpr BYTE channelEntries[] = {0x48,0x8B,0x99,0x70,0x03,0x00,0x00};
+    const auto* getChannelCode = reinterpret_cast<const BYTE*>(g_mesh25GetChannel);
+    g_mesh25ChannelRegistryReady = ready && IsReadableMemory(getChannelCode, 0x24) &&
+        !std::memcmp(getChannelCode + 0x15, channelCount, sizeof(channelCount)) &&
+        !std::memcmp(getChannelCode + 0x1D, channelEntries, sizeof(channelEntries));
+    Wh_Log(L"MESH 25H2 SOURCE OBSERVER: ready=%d client=%08X/%X imageType=%p sourceType=%p channelRegistry=%d",
            ready, dcompHeaders->FileHeader.TimeDateStamp, dcompHeaders->OptionalHeader.SizeOfImage,
-           g_mesh25ClientImageVtable, g_mesh25ClientRedirectVtable);
+           g_mesh25ClientImageVtable, g_mesh25ClientRedirectVtable, g_mesh25ChannelRegistryReady);
     return ready;
 }
 
@@ -9365,7 +9457,8 @@ static bool SimulateMeshStep(WobbleMesh& mesh, const WobblySettings& settings, d
         const double stiffness = std::clamp(settings.stiffness / 100.0, 0.01, 1.0);
         const double drag = std::clamp(settings.drag / 100.0, 0.01, 1.0);
         const double moveFactor = std::clamp(settings.moveFactor / 100.0, 0.01, 0.25);
-        const double baseRate = std::clamp(16.56 * std::sqrt(stiffness / 0.06 * 0.10 / moveFactor), 6.0, 80.0);
+        constexpr double transitionSpeed = 2.0;
+        const double baseRate = transitionSpeed * std::clamp(16.56 * std::sqrt(stiffness / 0.06 * 0.10 / moveFactor), 6.0, 80.0);
         // Drag is velocity retention, as in ordinary dragging: higher means less damping.
         const double dampingRatio = std::clamp(std::sqrt(0.06 / stiffness * 0.10 / moveFactor) *
             std::log(std::min(drag, MAX_VELOCITY_RETENTION)) / std::log(0.90), 0.60, 2.0);
@@ -9417,7 +9510,7 @@ static bool SimulateMeshStep(WobbleMesh& mesh, const WobblySettings& settings, d
                     nextVelocity = (speed - rate * slope * dt) * decay;
                 }
                 if (!std::isfinite(nextDistance) || !std::isfinite(nextVelocity) ||
-                    (std::abs(nextDistance) <= 0.35 && std::abs(nextVelocity) <= 8.0))
+                    (std::abs(nextDistance) <= 0.35 && std::abs(nextVelocity) <= 8.0 * transitionSpeed))
                 {
                     position = target;
                     velocity = 0.0;
