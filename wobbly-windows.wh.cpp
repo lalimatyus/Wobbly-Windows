@@ -2,7 +2,7 @@
 // @id              wobbly-windows
 // @name            Wobbly Windows
 // @description     The classic Compiz/KDE Plasma style Wobbly Windows effect for Windows 11!
-// @version         0.385
+// @version         0.386
 // @author          lalimatyus
 // @github          https://github.com/lalimatyus
 // @include         dwm.exe
@@ -3633,6 +3633,8 @@ static uintptr_t Mesh25UdwmRva(uintptr_t rva)
         case 0x16AA3: return 0x20E7B;
         case 0x15DFC: return 0x46B24;
         case 0x14E82: return 0x4764D;
+        case 0xF9E70: return 0x105DC8;
+        case 0xFAA00: return 0x106968;
         default: return 0;
     }
 }
@@ -3661,6 +3663,18 @@ static uintptr_t Mesh25CoreRva(uintptr_t rva)
         case 0x1C72C0: return 0x1ED1C0;
         case 0x21517F: return 0x236FF8;
         case 0x1DDA12: return 0x1C1992;
+        case 0x1FA5E0: return 0xCE558;
+        case 0x95918: return 0x90F00;
+        case 0x98F8: return 0x1047F0;
+        case 0xA4224: return 0x22324;
+        case 0xAE38: return 0x91DC0;
+        case 0x113FC0: return 0x112050;
+        case 0xD1C48: return 0x1A75C8;
+        case 0x136E10: return 0x20A20;
+        case 0x1CC60: return 0x4B354;
+        case 0x2F5420: return 0x32C1D0;
+        case 0x300D60: return 0x336258;
+        case 0x2F7F08: return 0x327B50;
         default: return 0;
     }
 }
@@ -3753,7 +3767,7 @@ static void InitializeMesh25Renderer()
         return IsDwmExecutableAddress(code) && IsReadableMemory(code, sizeof(expected)) &&
                !std::memcmp(code, expected, sizeof(expected));
     };
-    g_mesh25TransitionBoundsReady = g_mesh25Ready && originalPair &&
+    g_mesh25TransitionBoundsReady = g_mesh25Ready &&
         matchesBytes(0x41783, startRectLoads) && matchesBytes(0x417FC, startRectFlag);
     constexpr BYTE opacityField[] = {0xF2,0x0F,0x10,0x51,0x78};
     constexpr BYTE redirectIds[] = {0x48,0x8B,0x52,0x10,0x44,0x8B,0x42,0x18};
@@ -3762,7 +3776,7 @@ static void InitializeMesh25Renderer()
         matchesBytes(0x1CFB4, opacityField) && matchesBytes(0x403A7, redirectIds) &&
         InitializeMesh25SourceObserver();
     if (g_mesh25SeparatedCaptureReady) g_nativeVisualSetOpacity = g_mesh25SetOpacity;
-    g_mesh25AcrylicReady = g_mesh25SeparatedCaptureReady && originalPair && InitializeMesh25AcrylicBridge();
+    g_mesh25AcrylicReady = g_mesh25SeparatedCaptureReady && InitializeMesh25AcrylicBridge();
     Wh_Log(L"MESH 25H2 RENDERER: ready=%d capture=%d geometry=%d image=%d release=%d scene=%d",
            g_mesh25Ready, capture, geometry, image, release, scene);
     Wh_Log(L"MESH 25H2 TRANSITION SOURCE: nativeStartBounds=%d", g_mesh25TransitionBoundsReady);
@@ -3956,6 +3970,8 @@ std::atomic<void*> g_coreMaterialSourceRoot = nullptr, g_coreMaterialSourceImage
 // Per-source readiness metadata, protected by g_coreMaterialTargetLock.
 struct Mesh25SourceObservation
 {
+    unsigned updates = 0, matchingUpdates = 0;
+    unsigned lastUpdateImageId = 0, lastUpdateSourceId = 0, lastUpdateChannelId = 0;
     unsigned realizations = 0, selectedRealizations = 0, sourceRealizations = 0;
     long queryResult = E_PENDING;
     unsigned peerAttempts = 0, channelId = 0;
@@ -3996,6 +4012,9 @@ static void LogMesh25CaptureObservation(HWND hwnd, std::uint64_t key)
            hwnd, sample.clientImageId, sample.composition, sample.compositionCount,
            sample.renderChannelId, sample.nativeOwnerId, GetCurrentProcessId(),
            sample.tableCount, sample.tableStride, sample.rawImageVtable, sample.rawSourceVtable);
+    Wh_Log(L"MESH 25H2 UPDATE TRACE: HWND=%p updates=%u matching=%u lastImageId=%u "
+           L"lastSourceId=%u nativeChannel=%u", hwnd, sample.updates, sample.matchingUpdates,
+           sample.lastUpdateImageId, sample.lastUpdateSourceId, sample.lastUpdateChannelId);
 }
 
 static unsigned ReadMesh25Unsigned(const void* object, size_t offset, unsigned fallback = 0)
@@ -6157,6 +6176,8 @@ static void InitializeCoreMaterialBridge()
 }
 
 CoreImageRealize_t g_mesh25ImageRealizeOriginal = nullptr;
+using Mesh25ImageUpdate_t = long(__cdecl*)(void*, void*, const void*);
+Mesh25ImageUpdate_t g_mesh25ImageUpdateOriginal = nullptr;
 void* g_mesh25CachedImageVtable = nullptr;
 void* g_mesh25CachedResourceVtable = nullptr;
 using Mesh25QueryResource_t = long(__cdecl*)(void*, unsigned, const GUID&, void**);
@@ -6443,11 +6464,85 @@ static long __cdecl Mesh25ImageRealizeHook(void* image, const void* target, void
     return result;
 }
 
+static long __cdecl Mesh25ImageUpdateHook(void* image, void* table, const void* command)
+{
+    const auto epoch = g_coreMaterialTargetEpoch.load(std::memory_order_acquire);
+    const auto key = g_coreMaterialTargetKey.load(std::memory_order_acquire);
+    const bool candidate = key && g_mesh25ClientReady.load(std::memory_order_acquire) &&
+        !g_unloading.load(std::memory_order_acquire) &&
+        ReadMesh25Unsigned(command, 4) == static_cast<unsigned>(key) &&
+        ReadMesh25Unsigned(command, 0x28) == static_cast<unsigned>(key >> 32);
+    const long result = g_mesh25ImageUpdateOriginal(image, table, command);
+    if (key && !g_coreMaterialSourceImage.load(std::memory_order_acquire))
+    {
+        AcquireSRWLockExclusive(&g_coreMaterialTargetLock);
+        if (key == g_coreMaterialTargetKey.load(std::memory_order_relaxed) &&
+            epoch == g_coreMaterialTargetEpoch.load(std::memory_order_relaxed))
+        {
+            auto& sample = g_mesh25SourceObservation;
+            ++sample.updates;
+            sample.matchingUpdates += candidate;
+            sample.lastUpdateImageId = ReadMesh25Unsigned(command, 4);
+            sample.lastUpdateSourceId = ReadMesh25Unsigned(command, 0x28);
+            sample.lastUpdateChannelId = ReadMesh25Unsigned(ReadPointerMember(image, 0x38), 0x18, ~0U);
+        }
+        ReleaseSRWLockExclusive(&g_coreMaterialTargetLock);
+    }
+    if (!candidate || result < 0 || !table ||
+        g_coreMaterialSourceImage.load(std::memory_order_acquire)) return result;
+    void* channel = ReadPointerMember(image, 0x38);
+    const unsigned channelId = g_mesh25ClientChannelId.load(std::memory_order_acquire);
+    if (ReadPointerMember(channel, 0) != g_mesh25ChannelContextVtable ||
+        ReadMesh25Unsigned(channel, 0x18, ~0U) != channelId ||
+        ReadMesh25Unsigned(channel, 0x1C) != GetCurrentProcessId() ||
+        ReadPointerMember(channel, 0x30) != table ||
+        ReadPointerMember(image, 0) != g_mesh25CachedResourceVtable ||
+        ReadPointerMember(image, 0x48) != g_mesh25CachedImageVtable ||
+        g_mesh25GetResource(table, static_cast<unsigned>(key), 0x12) != image) return result;
+    void* source = g_mesh25GetResource(table, static_cast<unsigned>(key >> 32), 0xB4);
+    if (!source || ReadPointerMember(image, 0x88) != source) return result;
+    // Both objects come from typed native lookups in this exact update's table.
+    // The source is a CVisual; an interop redirect need not be a CRedirectVisual.
+    auto* ownedImage = static_cast<IUnknown*>(image);
+    auto* ownedSource = static_cast<IUnknown*>(source);
+    ownedImage->AddRef();
+    ownedSource->AddRef();
+    bool bound = false;
+    AcquireSRWLockExclusive(&g_coreMaterialTargetLock);
+    if (key == g_coreMaterialTargetKey.load(std::memory_order_relaxed) &&
+        epoch == g_coreMaterialTargetEpoch.load(std::memory_order_relaxed) &&
+        g_mesh25ClientReady.load(std::memory_order_relaxed) &&
+        channelId == g_mesh25ClientChannelId.load(std::memory_order_relaxed) &&
+        !g_coreMaterialSourceImage.load(std::memory_order_relaxed) &&
+        !g_unloading.load(std::memory_order_acquire))
+    {
+        g_mesh25ServerImage = ownedImage;
+        g_mesh25ServerSource = ownedSource;
+        g_coreMaterialReadyKey.store(0, std::memory_order_release);
+        g_coreMaterialTargetEpoch.fetch_add(1, std::memory_order_release);
+        g_coreMaterialSourceRoot.store(source, std::memory_order_release);
+        g_coreMaterialSourceImage.store(image, std::memory_order_release);
+        bound = true;
+    }
+    ReleaseSRWLockExclusive(&g_coreMaterialTargetLock);
+    if (!bound)
+    {
+        ownedSource->Release();
+        ownedImage->Release();
+    }
+    else
+        Wh_Log(L"MESH 25H2 CAPTURE PEER: HWND=%p channel=%u image=%p source=%p "
+               L"identity=native-update-and-resource-table",
+               g_coreMaterialTargetHwnd.load(std::memory_order_acquire), channelId, image, source);
+    return result;
+}
+
 static bool InitializeMesh25SourceObserver()
 {
     HMODULE core = GetModuleHandleW(L"dwmcore.dll");
     const auto base = reinterpret_cast<uintptr_t>(core);
     CoreImageRealize_t realize = nullptr;
+    Mesh25ImageUpdate_t update = nullptr;
     HMODULE dcomp = GetModuleHandleW(L"dcomp.dll");
     const auto* dcompHeaders = ReadDwmImageHeaders(dcomp);
     if (!dcompHeaders) return false;
@@ -6479,6 +6574,9 @@ static bool InitializeMesh25SourceObserver()
         {{L"protected: long __cdecl CCachedVisualImage::EnsureRenderTargetBitmap("
            L"class RenderTargetInfo const &,class IRenderTargetBitmap * *)"},
          &realize, nullptr, true},
+        {{L"public: long __cdecl CCachedVisualImage::ProcessUpdate("
+           L"class CResourceTable *,struct tagMILCMD_CACHEDVISUALIMAGE const *)"},
+         &update, nullptr, true},
         {{L"const CCachedVisualImage::`vftable'{for `IBitmapResource'}"},
          &g_mesh25CachedImageVtable, nullptr, true},
         {{L"const CCachedVisualImage::`vftable'{for `CResource'}"},
@@ -6518,6 +6616,8 @@ static bool InitializeMesh25SourceObserver()
         !std::memcmp(constructor + 10, interfaceStore, sizeof(interfaceStore)) &&
         bitmapInterface == reinterpret_cast<uintptr_t>(g_mesh25CachedImageVtable) &&
         IsReadableMemory(field, sizeof(sourceField)) && !std::memcmp(field, sourceField, sizeof(sourceField)) &&
+        reinterpret_cast<uintptr_t>(update) == base + Mesh25CoreRva(0x1FA5E0) &&
+        WindhawkUtils::SetFunctionHook(update, Mesh25ImageUpdateHook, &g_mesh25ImageUpdateOriginal) &&
         WindhawkUtils::SetFunctionHook(realize, Mesh25ImageRealizeHook, &g_mesh25ImageRealizeOriginal);
     Wh_Log(L"MESH 25H2 SOURCE OBSERVER: ready=%d client=%08X/%X imageType=%p sourceType=%p",
            ready, dcompHeaders->FileHeader.TimeDateStamp, dcompHeaders->OptionalHeader.SizeOfImage,
@@ -6703,19 +6803,28 @@ static bool InitializeMesh25AcrylicBridge()
     constexpr BYTE inputSize[] = {0x44,0x8D,0x42,0x70};
     constexpr BYTE contextPath[] = {0x4C,0x8B,0xB9,0x20,0x1F,0x00,0x00};
     constexpr BYTE desktopRegistry[] = {0x49,0x8B,0x93,0x90,0x00,0x00,0x00,0x49,0x8B,0xB3,0x98,0x00,0x00,0x00};
-    const bool ready = matches(0xA441F, inputSize) && matches(0x99A0, contextPath) &&
-        matches(0x99D9, desktopRegistry) &&
-        reinterpret_cast<uintptr_t>(draw) == base + 0x95918 &&
-        reinterpret_cast<uintptr_t>(validate) == base + 0x98F8 &&
-        reinterpret_cast<uintptr_t>(generate) == base + 0xA4224 &&
-        reinterpret_cast<uintptr_t>(g_mesh25BackdropValid) == base + 0xAE38 &&
-        reinterpret_cast<uintptr_t>(g_mesh25FindTreeData) == base + 0x113FC0 &&
-        reinterpret_cast<uintptr_t>(g_mesh25InputAssign) == base + 0xD1C48 &&
-        reinterpret_cast<uintptr_t>(g_mesh25InputDestroy) == base + 0x136E10 &&
-        reinterpret_cast<uintptr_t>(g_mesh25BitmapDestroy) == base + 0x1CC60 &&
-        reinterpret_cast<uintptr_t>(g_mesh25BackdropResourceVtable) == base + 0x2F5420 &&
-        reinterpret_cast<uintptr_t>(g_mesh25DesktopTreeVtable) == base + 0x300D60 &&
-        reinterpret_cast<uintptr_t>(g_mesh25DesktopDataVtable) == base + 0x2F7F08 &&
+    constexpr BYTE updatedContext[] = {0x4C,0x8B,0xB1,0x90,0x0C,0x00,0x00,0x48,0x8B,0xB1,0x20,0x1F,0x00,0x00};
+    constexpr BYTE updatedRegistry[] = {0x4D,0x8B,0x8B,0x90,0x00,0x00,0x00,0x49,0x8B,0x9B,0x98,0x00,0x00,0x00};
+    constexpr BYTE visualData[] = {0x4D,0x8D,0x9E,0x48,0x01,0x00,0x00};
+    constexpr BYTE imagePath[] = {0x4C,0x8B,0x82,0xF8,0x07,0x00,0x00,0x48,0x8B,0x92,0xF0,0x07,0x00,0x00};
+    constexpr BYTE inputFlags[] = {0x66,0xC7,0x47,0x68,0x01,0x01,0xC6,0x47,0x6A,0x01};
+    const bool updated = Mesh25CoreRva(0x98F8) == 0x1047F0;
+    const bool fields = updated ? matches(0x1C2FF, inputSize) && matches(0x104851, updatedContext) &&
+        matches(0x104881, visualData) && matches(0x104891, updatedRegistry) &&
+        matches(0x1048B1, imagePath) && matches(0x2257D, inputFlags) :
+        matches(0xA441F, inputSize) && matches(0x99A0, contextPath) && matches(0x99D9, desktopRegistry);
+    const bool ready = fields &&
+        reinterpret_cast<uintptr_t>(draw) == base + Mesh25CoreRva(0x95918) &&
+        reinterpret_cast<uintptr_t>(validate) == base + Mesh25CoreRva(0x98F8) &&
+        reinterpret_cast<uintptr_t>(generate) == base + Mesh25CoreRva(0xA4224) &&
+        reinterpret_cast<uintptr_t>(g_mesh25BackdropValid) == base + Mesh25CoreRva(0xAE38) &&
+        reinterpret_cast<uintptr_t>(g_mesh25FindTreeData) == base + Mesh25CoreRva(0x113FC0) &&
+        reinterpret_cast<uintptr_t>(g_mesh25InputAssign) == base + Mesh25CoreRva(0xD1C48) &&
+        reinterpret_cast<uintptr_t>(g_mesh25InputDestroy) == base + Mesh25CoreRva(0x136E10) &&
+        reinterpret_cast<uintptr_t>(g_mesh25BitmapDestroy) == base + Mesh25CoreRva(0x1CC60) &&
+        reinterpret_cast<uintptr_t>(g_mesh25BackdropResourceVtable) == base + Mesh25CoreRva(0x2F5420) &&
+        reinterpret_cast<uintptr_t>(g_mesh25DesktopTreeVtable) == base + Mesh25CoreRva(0x300D60) &&
+        reinterpret_cast<uintptr_t>(g_mesh25DesktopDataVtable) == base + Mesh25CoreRva(0x2F7F08) &&
         WindhawkUtils::SetFunctionHook(draw, Mesh25DrawVisualTreeHook, &g_mesh25DrawVisualTreeOriginal) &&
         WindhawkUtils::SetFunctionHook(validate, Mesh25BviValidationHook, &g_mesh25BviValidationOriginal) &&
         WindhawkUtils::SetFunctionHook(generate, Mesh25EffectInputHook, &g_mesh25EffectInputOriginal);
@@ -6781,15 +6890,20 @@ static void* GetMesh25ShellTransitionWindowData(const void* state)
     if (!state || !g_mesh25Ready) return nullptr;
     const auto* base = static_cast<const BYTE*>(g_dwmModuleLayout.imageBegin);
     const auto* handler = static_cast<const BYTE*>(state) - 0x18;
-    if (ReadPointerMember(handler, 0) != base + 0xF9E70) return nullptr;
+    if (ReadPointerMember(handler, 0) != base + Mesh25UdwmRva(0xF9E70)) return nullptr;
     // ITopLevelWindow3DWrapper is the implementation's +8 interface.
     void* wrapper = ReadPointerMember(handler, 0x20);
-    if (ReadPointerMember(wrapper, 0) != base + 0xFAA00) return nullptr;
+    if (ReadPointerMember(wrapper, 0) != base + Mesh25UdwmRva(0xFAA00)) return nullptr;
     void* window = ReadPointerMember(wrapper, 0x18);
     if (!IsDwmObjectPointerValid(window, g_topLevelWindow3DVtable)) return nullptr;
     void* data = ReadPointerMember(window, g_topLevelWindow3DWindowDataOffset);
-    if (!data || ReadPointerMember(data, g_windowDataTopLevelWindow3DOffset) != window)
-        return nullptr;
+    if (!data) return nullptr;
+    if (g_windowDataTopLevelWindow3DOffset != SIZE_MAX)
+    {
+        if (ReadPointerMember(data, g_windowDataTopLevelWindow3DOffset) != window) return nullptr;
+    }
+    else if (!IsTopLevelWindowForWindowData(
+        ReadPointerMember(data, g_windowDataTopLevelWindowOffset), data)) return nullptr;
     return data;
 }
 
@@ -6920,19 +7034,14 @@ static bool __cdecl ShellAnimationsEnabledHook(const void* state)
 static void InitializeLiveMeshShellTransition()
 {
     if (!g_meshWindowTransitionsReady.load(std::memory_order_acquire)) return;
-    if (g_mesh25Ready && g_dwmModuleLayout.timeDateStamp == 0x8A81DB9E)
-    {
-        Wh_Log(L"MESH 25H2 SHELL TRANSITION SUPPORT: ready=0 reason=updated-state-layout nativeAnimation=1");
-        return;
-    }
     if (g_mesh25Ready)
     {
         const auto* base = static_cast<const BYTE*>(g_dwmModuleLayout.imageBegin);
         auto matches = [base](uintptr_t rva, const auto& bytes)
         {
-            return IsDwmExecutableAddress(base + rva) &&
-                IsReadableMemory(base + rva, sizeof(bytes)) &&
-                !std::memcmp(base + rva, bytes, sizeof(bytes));
+            return IsDwmExecutableAddress(base + Mesh25UdwmRva(rva)) &&
+                IsReadableMemory(base + Mesh25UdwmRva(rva), sizeof(bytes)) &&
+                !std::memcmp(base + Mesh25UdwmRva(rva), bytes, sizeof(bytes));
         };
         constexpr BYTE prefix[] = {0x48,0x83,0xEC,0x48,0x48,0x8B,0x09,0x48,0x8D,0x54,0x24,0x50};
         constexpr BYTE caller[] = {0x49,0x8D,0x4D,0x18,0xE8,0x26,0xF9,0xFF,0xFF,0x84,0xC0,0x74,0x20};
@@ -6940,16 +7049,20 @@ static void InitializeLiveMeshShellTransition()
         constexpr BYTE captureBounds[] = {0x48,0x8D,0x56,0x4C,0x0F,0x10,0x00,0xF3,0x0F,0x7F,0x02};
         constexpr BYTE captureEntry[] = {0x48,0x89,0x5C,0x24,0x10,0x48,0x89,0x74,0x24,0x18};
         constexpr BYTE wrapper[] = {0x4D,0x89,0x51,0x20,0x4D,0x85,0xD2};
-        const bool ready = matches(0x147A8, prefix) && matches(0x14E79, caller) &&
-            matches(0x1506B, completion) && matches(0x15EC7, captureBounds) &&
+        constexpr BYTE updatedCaller[] = {0x49,0x8D,0x4D,0x18,0xE8,0x3F,0x9B,0x05,0x00,0x84,0xC0,0x0F,0x84,0xC4,0xFE,0xFF,0xFF};
+        constexpr BYTE updatedCompletion[] = {0xE8,0xF4,0xDE,0xFF,0xFF};
+        const bool updated = g_dwmModuleLayout.timeDateStamp == 0x8A81DB9E;
+        const bool nativeBranch = updated ? matches(0x14E79, updatedCaller) && matches(0x1506B, updatedCompletion) :
+            matches(0x14E79, caller) && matches(0x1506B, completion);
+        const bool ready = matches(0x147A8, prefix) && nativeBranch && matches(0x15EC7, captureBounds) &&
             matches(0x16AA3, wrapper) && matches(0x15DFC, captureEntry) &&
             WindhawkUtils::SetFunctionHook(reinterpret_cast<Mesh25CaptureTransition_t>(
-                const_cast<BYTE*>(base + 0x15DFC)), Mesh25CaptureTransitionHook,
+                const_cast<BYTE*>(base + Mesh25UdwmRva(0x15DFC))), Mesh25CaptureTransitionHook,
                 &g_mesh25CaptureTransitionOriginal) &&
             WindhawkUtils::SetFunctionHook(reinterpret_cast<ShellAnimationsEnabled_t>(
-                const_cast<BYTE*>(base + 0x147A8)), ShellAnimationsEnabledHook,
+                const_cast<BYTE*>(base + Mesh25UdwmRva(0x147A8))), ShellAnimationsEnabledHook,
                 &g_shellAnimationsEnabledOriginal);
-        if (ready) g_shellAnimationsReturnRva = 0x14E82;
+        if (ready) g_shellAnimationsReturnRva = Mesh25UdwmRva(0x14E82);
         Wh_Log(L"MESH 25H2 SHELL TRANSITION SUPPORT: ready=%d capturedStartBounds=1", ready);
         return;
     }
@@ -8219,8 +8332,8 @@ static void CreateMesh25Source(HWND hwnd, ULONGLONG generation, void* windowData
     if (result >= 0)
     {
         stage = L"UpdateImage";
+        if (pending.captureRoot) BindMesh25CaptureResources(pending);
         result = UpdateNativeMeshSourceImage(pending.image, pending.imageSourceProxy, width, height, padding);
-        if (result >= 0 && pending.captureRoot) BindMesh25CaptureResources(pending);
     }
     if (result >= 0)
     {
@@ -9252,7 +9365,10 @@ static bool SimulateMeshStep(WobbleMesh& mesh, const WobblySettings& settings, d
         const double stiffness = std::clamp(settings.stiffness / 100.0, 0.01, 1.0);
         const double drag = std::clamp(settings.drag / 100.0, 0.01, 1.0);
         const double moveFactor = std::clamp(settings.moveFactor / 100.0, 0.01, 0.25);
-        const double baseRate = 16.0 + 6.0 * stiffness + 2.0 * (1.0 - drag);
+        const double baseRate = std::clamp(16.56 * std::sqrt(stiffness / 0.06 * 0.10 / moveFactor), 6.0, 80.0);
+        // Drag is velocity retention, as in ordinary dragging: higher means less damping.
+        const double dampingRatio = std::clamp(std::sqrt(0.06 / stiffness * 0.10 / moveFactor) *
+            std::log(std::min(drag, MAX_VELOCITY_RETENTION)) / std::log(0.90), 0.60, 2.0);
         const double velocityScale = 1000.0 * moveFactor;
         mesh.active = false;
         const double lag = 0.10 + 0.30 * moveFactor;
@@ -9269,13 +9385,37 @@ static bool SimulateMeshStep(WobbleMesh& mesh, const WobblySettings& settings, d
                 const double behind = distance < 0.0 ? 1.0 - along : along;
                 const double rate = baseRate * point.geometryRateScale *
                     (1.0 - lag * (0.60 * behind + 0.80 * across * (1.0 - across) + 0.10 * across));
-                const double decay = std::exp(-rate * dt);
-                // Bound inherited velocity so a retarget stays on the same side of its destination.
-                const double toward = std::clamp(velocity * velocityScale,
-                    std::min(0.0, -rate * distance), std::max(0.0, -rate * distance));
-                const double slope = toward + rate * distance;
-                const double nextDistance = (distance + slope * dt) * decay;
-                const double nextVelocity = (toward - rate * slope * dt) * decay;
+                const double speed = velocity * velocityScale;
+                double nextDistance, nextVelocity;
+                if (dampingRatio < 1.0 - 1e-6)
+                {
+                    const double damp = rate * dampingRatio;
+                    const double frequency = rate * std::sqrt(1.0 - dampingRatio * dampingRatio);
+                    const double decay = std::exp(-damp * dt);
+                    const double cosine = std::cos(frequency * dt);
+                    const double sine = std::sin(frequency * dt) / frequency;
+                    nextDistance = decay * (distance * cosine + (speed + damp * distance) * sine);
+                    nextVelocity = decay * (speed * cosine - (damp * speed + rate * rate * distance) * sine);
+                }
+                else if (dampingRatio > 1.0 + 1e-6)
+                {
+                    const double root = std::sqrt(dampingRatio * dampingRatio - 1.0);
+                    const double slow = -rate / (dampingRatio + root);
+                    const double fast = -rate * (dampingRatio + root);
+                    const double a = (speed - fast * distance) / (slow - fast);
+                    const double b = distance - a;
+                    const double first = a * std::exp(slow * dt);
+                    const double second = b * std::exp(fast * dt);
+                    nextDistance = first + second;
+                    nextVelocity = slow * first + fast * second;
+                }
+                else
+                {
+                    const double decay = std::exp(-rate * dt);
+                    const double slope = speed + rate * distance;
+                    nextDistance = (distance + slope * dt) * decay;
+                    nextVelocity = (speed - rate * slope * dt) * decay;
+                }
                 if (!std::isfinite(nextDistance) || !std::isfinite(nextVelocity) ||
                     (std::abs(nextDistance) <= 0.35 && std::abs(nextVelocity) <= 8.0))
                 {
