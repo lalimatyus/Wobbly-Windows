@@ -2,7 +2,7 @@
 // @id              wobbly-windows
 // @name            Wobbly Windows
 // @description     The classic Compiz/KDE Plasma style Wobbly Windows effect for Windows 11!
-// @version         0.390
+// @version         0.391
 // @author          lalimatyus
 // @github          https://github.com/lalimatyus
 // @include         dwm.exe
@@ -6240,6 +6240,8 @@ struct Mesh25MaterialScope
     bool geometryReady = false;
     unsigned backdropPasses = 0;
     size_t backdropPixels = 0;
+    unsigned backdropInterpolation = 0;
+    long backdropResult = E_PENDING;
     const wchar_t* screenStage = L"Inactive";
     bool bound = false;
     const wchar_t* stage = L"Validation";
@@ -6270,11 +6272,12 @@ static void LogMesh25Material(const Mesh25MaterialScope& scope)
     {
         g_mesh25MaterialLogAt.store(now, std::memory_order_relaxed);
         Wh_Log(L"MESH 25H2 ACRYLIC: HWND=%p bound=%d stage=%s attempts=%u validations=%u "
-               L"screenStage=%s frame=%d graph=%.1fx%.1f passes=%u pixels=%llu",
+               L"screenStage=%s frame=%d graph=%.1fx%.1f passes=%u pixels=%llu interpolation=%u screenResult=0x%08X",
                g_coreMaterialTargetHwnd.load(std::memory_order_acquire),
                scope.bound, scope.stage, scope.attempts, scope.validations, scope.screenStage,
                scope.geometryReady, scope.backdropGraphSize.width, scope.backdropGraphSize.height, scope.backdropPasses,
-               static_cast<unsigned long long>(scope.backdropPixels));
+               static_cast<unsigned long long>(scope.backdropPixels), scope.backdropInterpolation,
+               static_cast<unsigned>(scope.backdropResult));
     }
 }
 
@@ -7250,6 +7253,8 @@ CoreBackdropPushTransform_t g_mesh25TransformPush = nullptr;
 CoreBackdropPopTransform_t g_mesh25TransformPop = nullptr;
 CoreBackdropFillBitmap_t g_mesh25BackdropFill = nullptr;
 CoreForegroundInputConstruct_t g_mesh25InputConstruct = nullptr;
+using Mesh25BitmapConstruct_t = void*(__cdecl*)(void*, void*);
+Mesh25BitmapConstruct_t g_mesh25BitmapConstruct = nullptr;
 CoreBackdropGetTag_t g_mesh25GetTag = nullptr;
 CoreCurrentTargetInfo_t g_mesh25TargetInfo = nullptr;
 CoreBackdropPushOptions_t g_mesh25OptionsPush = nullptr;
@@ -7338,10 +7343,14 @@ static bool PrepareMesh25BitmapInput(Mesh25BitmapInput& out, void*& bitmap, Core
     if (g_mesh25InputConstruct(out.input) != out.input) return false;
     out.initialized = true;
     if (ReadPointerMember(out.input, 0) || ReadPointerMember(out.input, 8)) return false;
-    // IRenderTargetBitmap extends IBitmapRealization at the same interface address.
-    // The empty managed input consumes PushOffScreen's caller-owned reference.
-    void* transferred = std::exchange(bitmap, nullptr);
-    std::memcpy(out.input + 8, &transferred, sizeof(transferred));
+    // Native 25H2 code converts IRenderTargetBitmap to IBitmapRealization at +8.
+    // Constructing CDrawListBitmap retains the adjusted interface; its caller
+    // still releases the original render-target interface independently.
+    if (!IsReadableMemory(bitmap, 16)) return false;
+    void* realization = static_cast<BYTE*>(bitmap) + 8;
+    if (!ReadPointerMember(realization, 0) ||
+        g_mesh25BitmapConstruct(out.input, realization) != out.input ||
+        ReadPointerMember(out.input, 0) || ReadPointerMember(out.input, 8) != realization) return false;
     if (g_mesh25BitmapSize(out.input, &out.storage) != &out.storage ||
         out.storage.width < logical.width || out.storage.height < logical.height ||
         out.storage.width > 8192 || out.storage.height > 8192) return false;
@@ -7419,20 +7428,27 @@ static bool DrawMesh25BackdropBitmap(Mesh25MaterialScope& scope, const CoreResou
                                       unsigned count, const void* properties, Mesh25BitmapInput& output)
 {
     Mesh25BackdropState before, after;
+    scope.stage = L"ScreenSpaceTargetState";
     if (!ReadMesh25BackdropState(scope.graphContext, before) || !IsMesh25MaterialCurrent(scope)) return false;
     void* bitmap = nullptr;
+    scope.stage = L"ScreenSpaceTarget";
     const long pushed = g_mesh25BackdropPush(scope.graphContext, &tag, &logical, display, 3, &bitmap);
+    scope.backdropResult = pushed;
     long drawing = E_FAIL;
     unsigned submitted = 0;
     if (pushed >= 0 && bitmap && IsMesh25MaterialCurrent(scope))
     {
+        scope.stage = L"ScreenSpaceTransform";
         drawing = g_mesh25TransformPush(scope.graphContext, nullptr, g_mesh25Identity, false, true);
+        scope.backdropResult = drawing;
         if (drawing >= 0)
         {
             for (; submitted < count && IsMesh25MaterialCurrent(scope); ++submitted)
             {
                 const CoreBackdropRectSpan span{1, rectangles + submitted};
+                scope.stage = L"ScreenSpaceDraw";
                 drawing = g_mesh25BackdropFill(scope.graphContext, source, &span, sampling + submitted);
+                scope.backdropResult = drawing;
                 if (drawing < 0) break;
             }
             g_mesh25TransformPop(scope.graphContext, true);
@@ -7442,9 +7458,18 @@ static bool DrawMesh25BackdropBitmap(Mesh25MaterialScope& scope, const CoreResou
     const bool restored = ReadMesh25BackdropState(scope.graphContext, after) && SameMesh25BackdropState(before, after);
     bool result = false;
     if (pushed >= 0 && bitmap && drawing >= 0 && submitted == count && popped >= 0 && restored && IsMesh25MaterialCurrent(scope))
+    {
+        scope.stage = L"ScreenSpaceBitmap";
         result = PrepareMesh25BitmapInput(output, bitmap, logical, domain, properties);
+        scope.backdropResult = result ? S_OK : E_NOINTERFACE;
+    }
     if (bitmap) g_mesh25BitmapDestroy(&bitmap);
-    if (popped < 0 || !restored) g_mesh25BackdropRenderReady.store(false, std::memory_order_release);
+    if (popped < 0 || !restored)
+    {
+        scope.stage = L"ScreenSpaceRestore";
+        scope.backdropResult = popped < 0 ? popped : E_UNEXPECTED;
+        g_mesh25BackdropRenderReady.store(false, std::memory_order_release);
+    }
     return result;
 }
 
@@ -7492,7 +7517,9 @@ static bool TryRenderMesh25Backdrop(Mesh25MaterialScope& scope, void* captured, 
         Mesh25BitmapInput filtered[kCoreBackdropFilterLevels], rendered;
         const void* input = source;
         CoreBackdropSizeU current = logical;
-        bool valid = ReadMesh25Unsigned(scope.graphContext, 0xF0) == 1;
+        scope.stage = L"ScreenSpaceInterpolation";
+        scope.backdropInterpolation = ReadMesh25Unsigned(scope.graphContext, 0xF0);
+        bool valid = scope.backdropInterpolation == 1;
         for (unsigned level = 0; valid && level < count; ++level)
         {
             scope.stage = L"ScreenSpaceFilter";
@@ -7515,7 +7542,7 @@ static bool TryRenderMesh25Backdrop(Mesh25MaterialScope& scope, void* captured, 
             input = filtered[level].input;
         }
         CoreBackdropWarp warp;
-        scope.stage = L"ScreenSpaceMapping";
+        if (valid) scope.stage = L"ScreenSpaceMapping";
         if (valid && PlanMesh25BackdropWarp(scope, captured, desktop, metadata, allocation, size, factorX, factorY, count != 0, warp))
         {
             scope.stage = L"ScreenSpaceRender";
@@ -7622,6 +7649,8 @@ static void InitializeMesh25BackdropRenderer()
         {{L"public: static class CMILMatrix_IdentityType const CMILMatrix::Identity"}, &g_mesh25Identity, nullptr, true},
         {{L"private: long __cdecl CDrawingContext::FillRectanglesWithDrawListBitmap(class CDrawListBitmap const &,class gsl::span<struct D2D_RECT_F const ,-1> const &,class MILMatrix3x2 const &)"}, &g_mesh25BackdropFill, nullptr, true},
         {{L"public: __cdecl EffectInput::EffectInput(void)"}, &g_mesh25InputConstruct, nullptr, true},
+        {{L"public: __cdecl CDrawListBitmap::CDrawListBitmap(class IBitmapRealization *)"},
+         &g_mesh25BitmapConstruct, nullptr, true},
         {{L"private: virtual class CResourceTag __cdecl CBackdropVisualImage::GetResourceTag(void)const "}, &g_mesh25GetTag, nullptr, true},
         {{L"public: virtual class RenderTargetInfo const & __cdecl CDrawingContext::GetCurrentRenderTargetInfo(void)const "}, &g_mesh25TargetInfo, nullptr, true},
         {{L"protected: long __cdecl CDrawingContext::PushRenderOptionsInternal(class CVisual const *,struct MilRenderOptions const *,bool)"}, &g_mesh25OptionsPush, nullptr, true},
@@ -7637,6 +7666,7 @@ static void InitializeMesh25BackdropRenderer()
         reinterpret_cast<uintptr_t>(g_mesh25Identity) == base + 0x44C900 &&
         reinterpret_cast<uintptr_t>(g_mesh25BackdropFill) == base + 0x547B0 &&
         reinterpret_cast<uintptr_t>(g_mesh25InputConstruct) == base + 0x1FE220 &&
+        reinterpret_cast<uintptr_t>(g_mesh25BitmapConstruct) == base + 0x14D8F0 &&
         reinterpret_cast<uintptr_t>(g_mesh25GetTag) == base + 0x235270 &&
         reinterpret_cast<uintptr_t>(g_mesh25TargetInfo) == base + 0x1FF0E0 &&
         reinterpret_cast<uintptr_t>(g_mesh25OptionsPush) == base + 0x10C670 &&
@@ -7715,6 +7745,16 @@ static void InitializeMesh25BackdropRenderer()
     constexpr BYTE bytes235277[] = {0xC7,0x42,0x08,0x19,0x00,0x00,0x00};
     ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + 0x235277), sizeof(bytes235277)) &&
         !std::memcmp(reinterpret_cast<void*>(base + 0x235277), bytes235277, sizeof(bytes235277));
+    // The native consumer adds eight before retaining and querying the bitmap size.
+    constexpr BYTE targetUpcast[] = {0x48,0x8D,0x5E,0x08};
+    constexpr BYTE realizationSize[] = {0x48,0x8B,0x40,0x20};
+    constexpr BYTE bitmapConstruct[] = {0x40,0x53,0x48,0x83,0xEC,0x20,0x48,0x83,0x21,0x00};
+    ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + 0x1571D5), sizeof(targetUpcast)) &&
+        !std::memcmp(reinterpret_cast<void*>(base + 0x1571D5), targetUpcast, sizeof(targetUpcast)) &&
+        IsReadableMemory(reinterpret_cast<void*>(base + 0x157231), sizeof(realizationSize)) &&
+        !std::memcmp(reinterpret_cast<void*>(base + 0x157231), realizationSize, sizeof(realizationSize)) &&
+        IsReadableMemory(reinterpret_cast<void*>(g_mesh25BitmapConstruct), sizeof(bitmapConstruct)) &&
+        !std::memcmp(reinterpret_cast<void*>(g_mesh25BitmapConstruct), bitmapConstruct, sizeof(bitmapConstruct));
     ready = ready && ReadPointerMember(g_mesh25ModernGeometryVtable, 8) == reinterpret_cast<void*>(base + 0x1E2760) &&
         ReadPointerMember(g_mesh25ModernGeometryVtable, 16) == reinterpret_cast<void*>(base + 0x22D0F0);
     g_mesh25BackdropTagName = reinterpret_cast<void*>(base + 0x3C3398);
