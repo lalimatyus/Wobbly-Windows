@@ -2,7 +2,7 @@
 // @id              wobbly-windows
 // @name            Wobbly Windows
 // @description     The classic Compiz/KDE Plasma style Wobbly Windows effect for Windows 11!
-// @version         0.391
+// @version         0.392
 // @author          lalimatyus
 // @github          https://github.com/lalimatyus
 // @include         dwm.exe
@@ -6239,7 +6239,9 @@ struct Mesh25MaterialScope
     CoreMaterialSizeF backdropGraphSize = {};
     bool geometryReady = false;
     unsigned backdropPasses = 0;
-    size_t backdropPixels = 0;
+    size_t backdropPixels = 0, backdropSourcePixels = 0;
+    CoreMaterialSizeF backdropCaptureSize = {};
+    const wchar_t* backdropCaptureStage = L"Inactive";
     unsigned backdropInterpolation = 0;
     long backdropResult = E_PENDING;
     const wchar_t* screenStage = L"Inactive";
@@ -6272,12 +6274,13 @@ static void LogMesh25Material(const Mesh25MaterialScope& scope)
     {
         g_mesh25MaterialLogAt.store(now, std::memory_order_relaxed);
         Wh_Log(L"MESH 25H2 ACRYLIC: HWND=%p bound=%d stage=%s attempts=%u validations=%u "
-               L"screenStage=%s frame=%d graph=%.1fx%.1f passes=%u pixels=%llu interpolation=%u screenResult=0x%08X",
+               L"screenStage=%s frame=%d graph=%.1fx%.1f passes=%u pixels=%llu interpolation=%u screenResult=0x%08X capture=%.0fx%.0f captureStage=%s sourcePixels=%llu",
                g_coreMaterialTargetHwnd.load(std::memory_order_acquire),
                scope.bound, scope.stage, scope.attempts, scope.validations, scope.screenStage,
                scope.geometryReady, scope.backdropGraphSize.width, scope.backdropGraphSize.height, scope.backdropPasses,
                static_cast<unsigned long long>(scope.backdropPixels), scope.backdropInterpolation,
-               static_cast<unsigned>(scope.backdropResult));
+               static_cast<unsigned>(scope.backdropResult), scope.backdropCaptureSize.width, scope.backdropCaptureSize.height,
+               scope.backdropCaptureStage, static_cast<unsigned long long>(scope.backdropSourcePixels));
     }
 }
 
@@ -7246,6 +7249,9 @@ static long __cdecl Mesh25DrawVisualTreeHook(void* context, const void* tree, co
     return result;
 }
 
+CoreOwnedImageCreate_t g_mesh25BackdropCreate = nullptr;
+CoreOwnedImageValidate_t g_mesh25BackdropValidate = nullptr;
+CoreOwnedRegister_t g_mesh25BackdropRegister = nullptr;
 CoreRenderSubgraphs_t g_mesh25SubgraphsOriginal = nullptr;
 CoreBackdropPushTarget_t g_mesh25BackdropPush = nullptr;
 CoreBackdropPopLayer_t g_mesh25BackdropPop = nullptr;
@@ -7366,11 +7372,17 @@ static bool PrepareMesh25BitmapInput(Mesh25BitmapInput& out, void*& bitmap, Core
     return true;
 }
 
+struct Mesh25BackdropCapture
+{
+    CoreBackdropRect bounds = {};
+    double offsetX = 0, offsetY = 0;
+};
+
 static bool PlanMesh25BackdropWarp(const Mesh25MaterialScope& scope, const void* captured,
                                     const void* desktop, const CoreMaterialInputMetadata& metadata,
                                     CoreBackdropSizeU allocation, CoreMaterialSizeF target,
                                     unsigned factorX, unsigned factorY, bool filtered,
-                                    CoreBackdropWarp& warp)
+                                    CoreBackdropWarp& warp, const Mesh25BackdropCapture* coverage = nullptr)
 {
     const auto* frame = scope.frame;
     if (!frame || !frame->ready || !metadata.readable || !factorX || !factorY ||
@@ -7381,7 +7393,7 @@ static bool PlanMesh25BackdropWarp(const Mesh25MaterialScope& scope, const void*
         !ReadMesh25DrawTransform(scope.graphContext, draw)) return false;
     const auto* a = capture.transform;
     const auto* b = source.transform;
-    if (std::abs(a[0] - b[0]) > 0.0001 || std::abs(a[4] - b[4]) > 0.0001 ||
+    if ((!coverage && (std::abs(a[0] - b[0]) > 0.0001 || std::abs(a[4] - b[4]) > 0.0001)) ||
         std::abs(draw[0] - a[0]) > 0.0001 || std::abs(draw[5] - a[4]) > 0.0001 ||
         draw[12] < frame->columns[1] - 1 || draw[13] < frame->rows[1] - 1 ||
         draw[12] + scope.graphSize.width * draw[0] > frame->columns[kCoreMeshSide - 1] + 1 ||
@@ -7391,8 +7403,8 @@ static bool PlanMesh25BackdropWarp(const Mesh25MaterialScope& scope, const void*
         view[2] <= view[0] || view[3] <= view[1]) return false;
     const double scaleX = (view[2] - view[0]) / (source.bounds.right - source.bounds.left) / factorX;
     const double scaleY = (view[3] - view[1]) / (source.bounds.bottom - source.bounds.top) / factorY;
-    const double offsetX = b[6] - a[6] - source.bounds.left;
-    const double offsetY = b[7] - a[7] - source.bounds.top;
+    const double offsetX = (coverage ? coverage->offsetX : b[6] - a[6]) - source.bounds.left;
+    const double offsetY = (coverage ? coverage->offsetY : b[7] - a[7]) - source.bounds.top;
     const double stepX = scope.graphSize.width * draw[0] / target.width;
     const double stepY = scope.graphSize.height * draw[5] / target.height;
     const double originX = filtered ? 0 : view[0], originY = filtered ? 0 : view[1];
@@ -7419,6 +7431,159 @@ static bool PlanMesh25BackdropWarp(const Mesh25MaterialScope& scope, const void*
                 static_cast<float>(values[2]), static_cast<float>(values[3]), static_cast<float>(tx), static_cast<float>(ty)};
         }
     warp.ready = true;
+    return true;
+}
+
+static bool PlanMesh25BackdropCapture(const Mesh25MaterialScope& scope, const void* captured,
+                                      const void* desktop, const void* input, Mesh25BackdropCapture& plan)
+{
+    Mesh25BackdropCoordinates capture, source;
+    CoreBackdropSizeU storage{};
+    CoreBackdropWarp warp;
+    const auto metadata = ReadCoreMaterialInputMetadata(input);
+    float draw[16]{};
+    if (!ReadMesh25BackdropCoordinates(captured, capture) || !ReadMesh25BackdropCoordinates(desktop, source) ||
+        !ReadMesh25DrawTransform(scope.graphContext, draw) || g_mesh25BitmapSize(input, &storage) != &storage ||
+        !PlanMesh25BackdropWarp(scope, captured, desktop, metadata, storage, {64, 64}, 1, 1, false, warp)) return false;
+    plan.offsetX = source.transform[6] - capture.transform[6];
+    plan.offsetY = source.transform[7] - capture.transform[7];
+    const double width = source.bounds.right - source.bounds.left;
+    const double height = source.bounds.bottom - source.bounds.top;
+    const double pixelsX = metadata.bounds[2] - metadata.bounds[0], pixelsY = metadata.bounds[3] - metadata.bounds[1];
+    double left = source.bounds.left, top = source.bounds.top, right = source.bounds.right, bottom = source.bounds.bottom;
+    auto include = [&](double x, double y)
+    {
+        left = std::min(left, x); top = std::min(top, y);
+        right = std::max(right, x); bottom = std::max(bottom, y);
+    };
+    // The current graph and UV grid can resize before the native desktop crop.
+    const double originX = draw[12] - scope.frame->columns[1] + plan.offsetX;
+    const double originY = draw[13] - scope.frame->rows[1] + plan.offsetY;
+    include(originX, originY);
+    include(originX + scope.graphSize.width * draw[0], originY + scope.graphSize.height * draw[5]);
+    for (unsigned i = 0; i < kCoreBackdropWarpTiles; ++i)
+    {
+        const auto& m = warp.sampling[i];
+        const auto& r = warp.rectangles[i];
+        // Cover the very same affine patch extrapolation used by the renderer.
+        for (double x : {r.left, r.right}) for (double y : {r.top, r.bottom})
+            include((m.m11*x + m.m21*y + m.dx - metadata.bounds[0]) * width/pixelsX + source.bounds.left,
+                    (m.m12*x + m.m22*y + m.dy - metadata.bounds[1]) * height/pixelsY + source.bounds.top);
+    }
+    const double margin = std::max(128.0, std::max(width, height) / 32.0);
+    const double bounds[] = {std::floor(left - margin), std::floor(top - margin),
+                             std::ceil(right + margin), std::ceil(bottom + margin)};
+    for (double value : bounds) if (!std::isfinite(value) || std::abs(value) > 1048576) return false;
+    const double w = bounds[2] - bounds[0], h = bounds[3] - bounds[1];
+    if (w < 1 || h < 1 || w > 8192 || h > 8192 || w*h > 33554432) return false;
+    plan.bounds = {static_cast<float>(bounds[0]), static_cast<float>(bounds[1]),
+                   static_cast<float>(bounds[2]), static_cast<float>(bounds[3])};
+    return true;
+}
+
+static void* FindExactMesh25Backdrop(void* data, const void* path)
+{
+    uintptr_t first = 0, last = 0;
+    if (ReadPointerMember(data, 0) != g_mesh25DesktopDataVtable || !ReadMesh25VisualPath(path, first, last)) return nullptr;
+    const auto begin = reinterpret_cast<uintptr_t>(ReadPointerMember(data, 0x90));
+    const auto end = reinterpret_cast<uintptr_t>(ReadPointerMember(data, 0x98));
+    if (!begin || end < begin || (end - begin) % 8 || end - begin > 32*8 ||
+        !IsReadableMemory(reinterpret_cast<void*>(begin), end - begin)) return nullptr;
+    void* found = nullptr;
+    for (auto entry = begin; entry < end; entry += 8)
+    {
+        void* image = ReadPointerMember(reinterpret_cast<void*>(entry), 0);
+        uintptr_t a = 0, b = 0;
+        if (ReadPointerMember(image, 0) != g_mesh25BackdropResourceVtable ||
+            !ReadMesh25VisualPath(static_cast<const BYTE*>(image) + 0x7F0, a, b) || b-a != last-first ||
+            std::memcmp(reinterpret_cast<void*>(a), reinterpret_cast<void*>(first), b-a)) continue;
+        if (found) return nullptr;
+        found = image;
+    }
+    return found;
+}
+
+struct Mesh25OwnedBackdrop
+{
+    IUnknown* original = nullptr;
+    IUnknown* image = nullptr;
+    void* bitmap = nullptr;
+    void* data = nullptr;
+    const void* path = nullptr;
+    bool registered = false, constructed = false;
+    alignas(16) BYTE input[0x70] = {};
+    bool Restore()
+    {
+        if (!registered) return true;
+        if (FindExactMesh25Backdrop(data, path) == image) g_mesh25BackdropRegister(data, path, original);
+        void* current = FindExactMesh25Backdrop(data, path);
+        registered = current == image;
+        return current == original;
+    }
+    ~Mesh25OwnedBackdrop()
+    {
+        // An intervening native update wins; never restore over a different image.
+        Restore();
+        if (constructed) g_mesh25InputDestroy(input);
+        if (bitmap) g_mesh25BitmapDestroy(&bitmap);
+        if (image) image->Release();
+        if (original) original->Release();
+    }
+    Mesh25OwnedBackdrop() = default;
+    Mesh25OwnedBackdrop(const Mesh25OwnedBackdrop&) = delete;
+    Mesh25OwnedBackdrop& operator=(const Mesh25OwnedBackdrop&) = delete;
+};
+
+static bool PrepareMesh25ExpandedBackdrop(Mesh25MaterialScope& scope, void* desktop,
+                                           Mesh25BackdropCapture& plan, Mesh25OwnedBackdrop& owned)
+{
+    scope.stage = L"ScreenSpaceCaptureOwner";
+    void* owner = ReadPointerMember(scope.context, 0xC90);
+    void* root = ReadPointerMember(desktop, 0x88);
+    void* composition = ReadPointerMember(desktop, 0x18);
+    const void* path = static_cast<const BYTE*>(desktop) + 0x7F0;
+    uintptr_t first = 0, last = 0;
+    if (!IsReadableMemory(desktop, 0x89B) || !owner || !root || !composition ||
+        ReadPointerMember(desktop, 0x7E8) != owner || ReadPointerMember(owner, 0x18) != composition ||
+        ReadPointerMember(root, 0x18) != composition || !ReadMesh25VisualPath(path, first, last)) return false;
+    void* tree = ReadPointerMember(reinterpret_cast<void*>(last - 8), 0);
+    void* data = ReadPointerMember(tree, 0) == g_mesh25DesktopTreeVtable ? g_mesh25FindTreeData(owner, tree) : nullptr;
+    const BYTE mode = *(static_cast<const BYTE*>(desktop) + 0x89A);
+    if (mode > 1 || ReadPointerMember(data, 0xF8) != owner || FindExactMesh25Backdrop(data, path) != desktop) return false;
+    const double pixels = (plan.bounds.right-plan.bounds.left) * double(plan.bounds.bottom-plan.bounds.top);
+    if (scope.backdropSourcePixels + pixels > 33554432 || !IsMesh25MaterialCurrent(scope)) return false;
+    scope.backdropSourcePixels += static_cast<size_t>(pixels);
+    owned.original = static_cast<IUnknown*>(desktop);
+    owned.original->AddRef();
+    scope.stage = L"ScreenSpaceCaptureCreate";
+    void* created = nullptr;
+    scope.backdropResult = g_mesh25BackdropCreate(composition, owner, path, mode != 0, &created);
+    owned.image = static_cast<IUnknown*>(created);
+    if (scope.backdropResult < 0 || !owned.image || ReadPointerMember(owned.image, 0) != g_mesh25BackdropResourceVtable ||
+        ReadPointerMember(owned.image, 0x7E8) != owner || !IsMesh25MaterialCurrent(scope) ||
+        FindExactMesh25Backdrop(data, path) != desktop) return false;
+    owned.data = data; owned.path = path; owned.registered = true;
+    g_mesh25BackdropRegister(data, path, owned.image);
+    if (FindExactMesh25Backdrop(data, path) != owned.image || !IsMesh25MaterialCurrent(scope)) return false;
+    scope.stage = L"ScreenSpaceCaptureValidate";
+    bool changed = false;
+    scope.backdropResult = g_mesh25BackdropValidate(owned.image, root, &plan.bounds, false, &changed);
+    if (scope.backdropResult < 0 || ReadPointerMember(owned.image, 0x88) != root || !IsMesh25MaterialCurrent(scope) ||
+        FindExactMesh25Backdrop(data, path) != owned.image) return false;
+    scope.stage = L"ScreenSpaceCaptureRealize";
+    scope.backdropResult = g_mesh25ImageRealizeOriginal(owned.image, scope.target, &owned.bitmap);
+    if (scope.backdropResult < 0 || !owned.bitmap || !IsMesh25MaterialCurrent(scope) ||
+        FindExactMesh25Backdrop(data, path) != owned.image || !g_mesh25BackdropValid(owned.image, scope.target)) return false;
+    void* result = g_mesh25EffectInputOriginal(owned.image, owned.input);
+    owned.constructed = true;
+    Mesh25BackdropCoordinates coordinates;
+    const bool covered = ReadMesh25BackdropCoordinates(owned.image, coordinates) &&
+        coordinates.bounds.left <= plan.bounds.left && coordinates.bounds.top <= plan.bounds.top &&
+        coordinates.bounds.right >= plan.bounds.right && coordinates.bounds.bottom >= plan.bounds.bottom;
+    scope.stage = L"ScreenSpaceCaptureRestore";
+    if (!owned.Restore() || result != owned.input || !covered || !IsMesh25MaterialCurrent(scope)) return false;
+    scope.backdropCaptureSize = {coordinates.bounds.right - coordinates.bounds.left,
+                                 coordinates.bounds.bottom - coordinates.bounds.top};
     return true;
 }
 
@@ -7474,7 +7639,7 @@ static bool DrawMesh25BackdropBitmap(Mesh25MaterialScope& scope, const CoreResou
 }
 
 static bool TryRenderMesh25Backdrop(Mesh25MaterialScope& scope, void* captured, void* desktop,
-                                     const void* source, void* output)
+                                     const void* source, void* output, const Mesh25BackdropCapture* coverage = nullptr)
 {
     if (!g_mesh25BackdropRenderReady.load(std::memory_order_acquire) || !scope.frame ||
         scope.graphContext != scope.context || scope.backdropPasses >= 8 || !IsMesh25MaterialCurrent(scope) ||
@@ -7543,7 +7708,7 @@ static bool TryRenderMesh25Backdrop(Mesh25MaterialScope& scope, void* captured, 
         }
         CoreBackdropWarp warp;
         if (valid) scope.stage = L"ScreenSpaceMapping";
-        if (valid && PlanMesh25BackdropWarp(scope, captured, desktop, metadata, allocation, size, factorX, factorY, count != 0, warp))
+        if (valid && PlanMesh25BackdropWarp(scope, captured, desktop, metadata, allocation, size, factorX, factorY, count != 0, warp, coverage))
         {
             scope.stage = L"ScreenSpaceRender";
             bound = DrawMesh25BackdropBitmap(scope, tag, display, size, scope.graphSize, input,
@@ -7619,8 +7784,20 @@ static void* __cdecl Mesh25EffectInputHook(void* image, void* output)
     if (!valid || !IsMesh25MaterialCurrent(*scope)) return result;
     void* generated = g_mesh25EffectInputOriginal(source, native.input);
     native.constructed = true;
-    if (generated == native.input && IsMesh25MaterialCurrent(*scope) &&
-        TryRenderMesh25Backdrop(*scope, image, source, native.input, output)) return result;
+    if (generated == native.input && IsMesh25MaterialCurrent(*scope))
+    {
+        Mesh25BackdropCapture coverage;
+        Mesh25OwnedBackdrop expanded;
+        scope->stage = L"ScreenSpaceCoverage";
+        const bool prepared = g_mesh25BackdropRenderReady.load(std::memory_order_acquire) &&
+            scope->backdropPasses < 8 && PlanMesh25BackdropCapture(*scope, image, source, native.input, coverage) &&
+            PrepareMesh25ExpandedBackdrop(*scope, source, coverage, expanded);
+        scope->backdropCaptureStage = prepared ? L"Ready" : scope->stage;
+        if (prepared &&
+            TryRenderMesh25Backdrop(*scope, image, expanded.image, expanded.input, output, &coverage)) return result;
+        // If a native expansion cannot be completed, preserve the working input.
+        if (TryRenderMesh25Backdrop(*scope, image, source, native.input, output)) return result;
+    }
     scope->screenStage = scope->stage;
     scope->stage = L"NativeMapping";
     if (generated != native.input || !IsReadableMemory(output, sizeof(native.input)) ||
@@ -7642,6 +7819,9 @@ static void InitializeMesh25BackdropRenderer()
     const auto base = reinterpret_cast<uintptr_t>(core);
     CoreRenderSubgraphs_t graph = nullptr;
     const WindhawkUtils::SYMBOL_HOOK dwmcoreDllBackdropHooks[] = {
+        {{L"public: static long __cdecl CBackdropVisualImage::Create(class CComposition *,class CVisual const *,class CVisualTreePath const &,bool,class CBackdropVisualImage * *)"}, &g_mesh25BackdropCreate, nullptr, true},
+        {{L"public: long __cdecl CBackdropVisualImage::ValidateRootAndSourceRectangle(class CVisual *,class TMilRect_<float,struct D2D_RECT_F,struct D3D_RECT_F,struct D2D_POINTANDSIZE_F,struct RectUniqueness::NotNeeded> const &,bool,bool *)"}, &g_mesh25BackdropValidate, nullptr, true},
+        {{L"protected: void __cdecl CTreeData::SetBackdropVisualImage(class CVisualTreePath const &,class CBackdropVisualImage *)"}, &g_mesh25BackdropRegister, nullptr, true},
         {{L"public: long __cdecl CDrawingContext::PushOffScreenRenderingLayer(class CResourceTag const &,struct D2D_SIZE_F const &,class DisplayId,enum CacheMode::Enum,class IRenderTargetBitmap * *)"}, &g_mesh25BackdropPush, nullptr, true},
         {{L"public: long __cdecl CDrawingContext::PopLayer(void)"}, &g_mesh25BackdropPop, nullptr, true},
         {{L"protected: long __cdecl CDrawingContext::PushTransformInternal(class CVisual const *,class CMILMatrix const *,bool,bool)"}, &g_mesh25TransformPush, nullptr, true},
@@ -7659,6 +7839,9 @@ static void InitializeMesh25BackdropRenderer()
     };
     WindhawkUtils::HookSymbols(core, dwmcoreDllBackdropHooks, ARRAYSIZE(dwmcoreDllBackdropHooks));
     bool ready =
+        reinterpret_cast<uintptr_t>(g_mesh25BackdropCreate) == base + 0x177BE8 &&
+        reinterpret_cast<uintptr_t>(g_mesh25BackdropValidate) == base + 0x105420 &&
+        reinterpret_cast<uintptr_t>(g_mesh25BackdropRegister) == base + 0x179308 &&
         reinterpret_cast<uintptr_t>(g_mesh25BackdropPush) == base + 0xBB814 &&
         reinterpret_cast<uintptr_t>(g_mesh25BackdropPop) == base + 0x8CE90 &&
         reinterpret_cast<uintptr_t>(g_mesh25TransformPush) == base + 0x91F10 &&
@@ -7745,6 +7928,36 @@ static void InitializeMesh25BackdropRenderer()
     constexpr BYTE bytes235277[] = {0xC7,0x42,0x08,0x19,0x00,0x00,0x00};
     ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + 0x235277), sizeof(bytes235277)) &&
         !std::memcmp(reinterpret_cast<void*>(base + 0x235277), bytes235277, sizeof(bytes235277));
+    constexpr BYTE capture177BE8[] = {0x48,0x8B,0xC4,0x48,0x89,0x58,0x08,0x48};
+    ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + 0x177BE8), sizeof(capture177BE8)) &&
+        !std::memcmp(reinterpret_cast<void*>(base + 0x177BE8), capture177BE8, sizeof(capture177BE8));
+    constexpr BYTE capture105420[] = {0x40,0x53,0x56,0x41,0x54,0x41,0x55,0x41,0x56};
+    ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + 0x105420), sizeof(capture105420)) &&
+        !std::memcmp(reinterpret_cast<void*>(base + 0x105420), capture105420, sizeof(capture105420));
+    constexpr BYTE capture179308[] = {0x48,0x89,0x5C,0x24,0x08,0x48,0x89,0x74};
+    ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + 0x179308), sizeof(capture179308)) &&
+        !std::memcmp(reinterpret_cast<void*>(base + 0x179308), capture179308, sizeof(capture179308));
+    constexpr BYTE capture177CEA[] = {0x4C,0x89,0x9F,0xE8,0x07,0x00,0x00};
+    ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + 0x177CEA), sizeof(capture177CEA)) &&
+        !std::memcmp(reinterpret_cast<void*>(base + 0x177CEA), capture177CEA, sizeof(capture177CEA));
+    constexpr BYTE capture177DB5[] = {0x88,0x87,0x9A,0x08,0x00,0x00};
+    ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + 0x177DB5), sizeof(capture177DB5)) &&
+        !std::memcmp(reinterpret_cast<void*>(base + 0x177DB5), capture177DB5, sizeof(capture177DB5));
+    constexpr BYTE capture1054B3[] = {0x4C,0x39,0x99,0x88,0x00,0x00,0x00};
+    ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + 0x1054B3), sizeof(capture1054B3)) &&
+        !std::memcmp(reinterpret_cast<void*>(base + 0x1054B3), capture1054B3, sizeof(capture1054B3));
+    constexpr BYTE capture105526[] = {0x41,0x0F,0x11,0x86,0x28,0x08,0x00,0x00};
+    ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + 0x105526), sizeof(capture105526)) &&
+        !std::memcmp(reinterpret_cast<void*>(base + 0x105526), capture105526, sizeof(capture105526));
+    constexpr BYTE capture179317[] = {0x48,0x8B,0x99,0x90,0x00,0x00,0x00};
+    ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + 0x179317), sizeof(capture179317)) &&
+        !std::memcmp(reinterpret_cast<void*>(base + 0x179317), capture179317, sizeof(capture179317));
+    constexpr BYTE capture17935B[] = {0x48,0x8B,0x87,0xF8,0x00,0x00,0x00};
+    ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + 0x17935B), sizeof(capture17935B)) &&
+        !std::memcmp(reinterpret_cast<void*>(base + 0x17935B), capture17935B, sizeof(capture17935B));
+    constexpr BYTE capture179362[] = {0x48,0x8B,0x48,0x18};
+    ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + 0x179362), sizeof(capture179362)) &&
+        !std::memcmp(reinterpret_cast<void*>(base + 0x179362), capture179362, sizeof(capture179362));
     // The native consumer adds eight before retaining and querying the bitmap size.
     constexpr BYTE targetUpcast[] = {0x48,0x8D,0x5E,0x08};
     constexpr BYTE realizationSize[] = {0x48,0x8B,0x40,0x20};
@@ -7757,6 +7970,8 @@ static void InitializeMesh25BackdropRenderer()
         !std::memcmp(reinterpret_cast<void*>(g_mesh25BitmapConstruct), bitmapConstruct, sizeof(bitmapConstruct));
     ready = ready && ReadPointerMember(g_mesh25ModernGeometryVtable, 8) == reinterpret_cast<void*>(base + 0x1E2760) &&
         ReadPointerMember(g_mesh25ModernGeometryVtable, 16) == reinterpret_cast<void*>(base + 0x22D0F0);
+    ready = ready && ReadPointerMember(g_mesh25BackdropResourceVtable, 8) == reinterpret_cast<void*>(base + 0x1E2760) &&
+        ReadPointerMember(g_mesh25BackdropResourceVtable, 16) == reinterpret_cast<void*>(base + 0x22D0F0);
     g_mesh25BackdropTagName = reinterpret_cast<void*>(base + 0x3C3398);
     ready = ready && WindhawkUtils::SetFunctionHook(graph, Mesh25SubgraphsHook, &g_mesh25SubgraphsOriginal);
     g_mesh25BackdropRenderReady.store(ready, std::memory_order_release);
