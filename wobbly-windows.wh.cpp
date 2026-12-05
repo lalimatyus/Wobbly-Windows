@@ -2,7 +2,7 @@
 // @id              wobbly-windows
 // @name            Wobbly Windows
 // @description     The classic Compiz/KDE Plasma style Wobbly Windows effect for Windows 11!
-// @version         0.392
+// @version         0.393
 // @author          lalimatyus
 // @github          https://github.com/lalimatyus
 // @include         dwm.exe
@@ -6240,7 +6240,7 @@ struct Mesh25MaterialScope
     bool geometryReady = false;
     unsigned backdropPasses = 0;
     size_t backdropPixels = 0, backdropSourcePixels = 0;
-    CoreMaterialSizeF backdropCaptureSize = {};
+    CoreMaterialSizeF backdropCaptureSize = {}, backdropRenderSize = {};
     const wchar_t* backdropCaptureStage = L"Inactive";
     unsigned backdropInterpolation = 0;
     long backdropResult = E_PENDING;
@@ -6274,13 +6274,14 @@ static void LogMesh25Material(const Mesh25MaterialScope& scope)
     {
         g_mesh25MaterialLogAt.store(now, std::memory_order_relaxed);
         Wh_Log(L"MESH 25H2 ACRYLIC: HWND=%p bound=%d stage=%s attempts=%u validations=%u "
-               L"screenStage=%s frame=%d graph=%.1fx%.1f passes=%u pixels=%llu interpolation=%u screenResult=0x%08X capture=%.0fx%.0f captureStage=%s sourcePixels=%llu",
+               L"screenStage=%s frame=%d graph=%.1fx%.1f passes=%u pixels=%llu interpolation=%u screenResult=0x%08X capture=%.0fx%.0f captureStage=%s sourcePixels=%llu output=%.0fx%.0f tiles=64",
                g_coreMaterialTargetHwnd.load(std::memory_order_acquire),
                scope.bound, scope.stage, scope.attempts, scope.validations, scope.screenStage,
                scope.geometryReady, scope.backdropGraphSize.width, scope.backdropGraphSize.height, scope.backdropPasses,
                static_cast<unsigned long long>(scope.backdropPixels), scope.backdropInterpolation,
                static_cast<unsigned>(scope.backdropResult), scope.backdropCaptureSize.width, scope.backdropCaptureSize.height,
-               scope.backdropCaptureStage, static_cast<unsigned long long>(scope.backdropSourcePixels));
+               scope.backdropCaptureStage, static_cast<unsigned long long>(scope.backdropSourcePixels),
+               scope.backdropRenderSize.width, scope.backdropRenderSize.height);
     }
 }
 
@@ -7372,6 +7373,64 @@ static bool PrepareMesh25BitmapInput(Mesh25BitmapInput& out, void*& bitmap, Core
     return true;
 }
 
+constexpr unsigned kMesh25BackdropWarpSide = 8, kMesh25BackdropWarpTiles = 64;
+struct Mesh25BackdropWarp
+{
+    bool ready = false;
+    CoreBackdropRect rectangles[kMesh25BackdropWarpTiles] = {};
+    CoreBackdropAffine sampling[kMesh25BackdropWarpTiles] = {};
+};
+
+// RenderSubgraphs may still carry the previous window size during a native
+// maximize/restore. Clip that obsolete domain to the current proven image UVs;
+// the input matrix preserves its original pixel origin without stretching.
+static bool ReadMesh25BackdropDomain(const Mesh25MaterialScope& scope, float (&draw)[16],
+                                      CoreMaterialSizeF& domain)
+{
+    const auto* frame = scope.frame;
+    if (!frame || !frame->ready || !ReadMesh25DrawTransform(scope.graphContext, draw) ||
+        !std::isfinite(scope.graphSize.width) || !std::isfinite(scope.graphSize.height) ||
+        scope.graphSize.width < 1 || scope.graphSize.height < 1 ||
+        scope.graphSize.width > 32768 || scope.graphSize.height > 32768 ||
+        draw[12] < frame->columns[1] - 1 || draw[13] < frame->rows[1] - 1) return false;
+    domain = {std::min(scope.graphSize.width, (frame->columns[kCoreMeshSide - 1] - draw[12])/draw[0]),
+              std::min(scope.graphSize.height, (frame->rows[kCoreMeshSide - 1] - draw[13])/draw[5])};
+    return domain.width >= 1 && domain.height >= 1;
+}
+
+static CoreMaterialSizeF Mesh25BackdropOutputSize(const Mesh25MaterialScope& scope)
+{
+    float draw[16]{};
+    CoreMaterialSizeF domain;
+    if (!ReadMesh25BackdropDomain(scope, draw, domain)) return {};
+    // Keep an eight-physical-pixel footprint on either monitor. A fixed 64x64
+    // input becomes visibly coarse on a maximized high-resolution window.
+    return {std::min(domain.width, std::clamp(std::ceil(domain.width*draw[0]/8), 64.0f, 512.0f)),
+            std::min(domain.height, std::clamp(std::ceil(domain.height*draw[5]/8), 64.0f, 512.0f))};
+}
+
+static unsigned PlanMesh25BackdropFilter(CoreBackdropSizeU source, CoreMaterialSizeF target,
+                                         CoreBackdropSizeU (&sizes)[8], size_t& pixels)
+{
+    if (!source.width || !source.height || source.width > 8192 || source.height > 8192 ||
+        !std::isfinite(target.width) || !std::isfinite(target.height) ||
+        target.width < 1 || target.height < 1 || target.width > 512 || target.height > 512) return 0;
+    CoreBackdropSizeU plan[kCoreBackdropFilterLevels] = {};
+    size_t total = 0;
+    unsigned count = 0;
+    while (source.width > 2*target.width || source.height > 2*target.height)
+    {
+        if (count == kCoreBackdropFilterLevels) return 0;
+        source.width = source.width > 2*target.width ? (source.width+1)/2 : source.width;
+        source.height = source.height > 2*target.height ? (source.height+1)/2 : source.height;
+        total += size_t{source.width}*source.height;
+        if (total > kCoreBackdropFilterPixels) return 0;
+        plan[count++] = source;
+    }
+    std::memcpy(sizes, plan, sizeof(plan)); pixels = total;
+    return count;
+}
+
 struct Mesh25BackdropCapture
 {
     CoreBackdropRect bounds = {};
@@ -7382,22 +7441,21 @@ static bool PlanMesh25BackdropWarp(const Mesh25MaterialScope& scope, const void*
                                     const void* desktop, const CoreMaterialInputMetadata& metadata,
                                     CoreBackdropSizeU allocation, CoreMaterialSizeF target,
                                     unsigned factorX, unsigned factorY, bool filtered,
-                                    CoreBackdropWarp& warp, const Mesh25BackdropCapture* coverage = nullptr)
+                                    Mesh25BackdropWarp& warp, const Mesh25BackdropCapture* coverage = nullptr)
 {
     const auto* frame = scope.frame;
     if (!frame || !frame->ready || !metadata.readable || !factorX || !factorY ||
         frame->image != scope.image || frame->epoch != scope.epoch || !IsMesh25MaterialCurrent(scope)) return false;
     Mesh25BackdropCoordinates capture, source;
     float draw[16]{};
+    CoreMaterialSizeF domain;
     if (!ReadMesh25BackdropCoordinates(captured, capture) || !ReadMesh25BackdropCoordinates(desktop, source) ||
-        !ReadMesh25DrawTransform(scope.graphContext, draw)) return false;
+        !ReadMesh25BackdropDomain(scope, draw, domain)) return false;
     const auto* a = capture.transform;
     const auto* b = source.transform;
     if ((!coverage && (std::abs(a[0] - b[0]) > 0.0001 || std::abs(a[4] - b[4]) > 0.0001)) ||
         std::abs(draw[0] - a[0]) > 0.0001 || std::abs(draw[5] - a[4]) > 0.0001 ||
-        draw[12] < frame->columns[1] - 1 || draw[13] < frame->rows[1] - 1 ||
-        draw[12] + scope.graphSize.width * draw[0] > frame->columns[kCoreMeshSide - 1] + 1 ||
-        draw[13] + scope.graphSize.height * draw[5] > frame->rows[kCoreMeshSide - 1] + 1) return false;
+        draw[12] < frame->columns[1] - 1 || draw[13] < frame->rows[1] - 1) return false;
     const auto& view = metadata.bounds;
     if (view[0] < 0 || view[1] < 0 || view[2] > allocation.width || view[3] > allocation.height ||
         view[2] <= view[0] || view[3] <= view[1]) return false;
@@ -7405,16 +7463,16 @@ static bool PlanMesh25BackdropWarp(const Mesh25MaterialScope& scope, const void*
     const double scaleY = (view[3] - view[1]) / (source.bounds.bottom - source.bounds.top) / factorY;
     const double offsetX = (coverage ? coverage->offsetX : b[6] - a[6]) - source.bounds.left;
     const double offsetY = (coverage ? coverage->offsetY : b[7] - a[7]) - source.bounds.top;
-    const double stepX = scope.graphSize.width * draw[0] / target.width;
-    const double stepY = scope.graphSize.height * draw[5] / target.height;
+    const double stepX = domain.width * draw[0] / target.width;
+    const double stepY = domain.height * draw[5] / target.height;
     const double originX = filtered ? 0 : view[0], originY = filtered ? 0 : view[1];
-    for (unsigned row = 0; row < kCoreBackdropWarpSide; ++row)
-        for (unsigned col = 0; col < kCoreBackdropWarpSide; ++col)
+    for (unsigned row = 0; row < kMesh25BackdropWarpSide; ++row)
+        for (unsigned col = 0; col < kMesh25BackdropWarpSide; ++col)
         {
-            const auto index = row * kCoreBackdropWarpSide + col;
+            const auto index = row * kMesh25BackdropWarpSide + col;
             auto& rectangle = warp.rectangles[index];
-            rectangle = {target.width * col / kCoreBackdropWarpSide, target.height * row / kCoreBackdropWarpSide,
-                         target.width * (col + 1) / kCoreBackdropWarpSide, target.height * (row + 1) / kCoreBackdropWarpSide};
+            rectangle = {target.width * col / kMesh25BackdropWarpSide, target.height * row / kMesh25BackdropWarpSide,
+                         target.width * (col + 1) / kMesh25BackdropWarpSide, target.height * (row + 1) / kMesh25BackdropWarpSide};
             const double cx = (rectangle.left + rectangle.right) * 0.5;
             const double cy = (rectangle.top + rectangle.bottom) * 0.5;
             double x = 0, y = 0, j[4]{};
@@ -7439,11 +7497,12 @@ static bool PlanMesh25BackdropCapture(const Mesh25MaterialScope& scope, const vo
 {
     Mesh25BackdropCoordinates capture, source;
     CoreBackdropSizeU storage{};
-    CoreBackdropWarp warp;
+    Mesh25BackdropWarp warp;
     const auto metadata = ReadCoreMaterialInputMetadata(input);
     float draw[16]{};
+    CoreMaterialSizeF domain;
     if (!ReadMesh25BackdropCoordinates(captured, capture) || !ReadMesh25BackdropCoordinates(desktop, source) ||
-        !ReadMesh25DrawTransform(scope.graphContext, draw) || g_mesh25BitmapSize(input, &storage) != &storage ||
+        !ReadMesh25BackdropDomain(scope, draw, domain) || g_mesh25BitmapSize(input, &storage) != &storage ||
         !PlanMesh25BackdropWarp(scope, captured, desktop, metadata, storage, {64, 64}, 1, 1, false, warp)) return false;
     plan.offsetX = source.transform[6] - capture.transform[6];
     plan.offsetY = source.transform[7] - capture.transform[7];
@@ -7460,8 +7519,8 @@ static bool PlanMesh25BackdropCapture(const Mesh25MaterialScope& scope, const vo
     const double originX = draw[12] - scope.frame->columns[1] + plan.offsetX;
     const double originY = draw[13] - scope.frame->rows[1] + plan.offsetY;
     include(originX, originY);
-    include(originX + scope.graphSize.width * draw[0], originY + scope.graphSize.height * draw[5]);
-    for (unsigned i = 0; i < kCoreBackdropWarpTiles; ++i)
+    include(originX + domain.width * draw[0], originY + domain.height * draw[5]);
+    for (unsigned i = 0; i < kMesh25BackdropWarpTiles; ++i)
     {
         const auto& m = warp.sampling[i];
         const auto& r = warp.rectangles[i];
@@ -7667,10 +7726,14 @@ static bool TryRenderMesh25Backdrop(Mesh25MaterialScope& scope, void* captured, 
     if (!ReadMesh25BackdropState(scope.graphContext, before)) return false;
     unsigned display = 0;
     std::memcpy(&display, before.targetInfo + 8, 4);
-    const CoreMaterialSizeF size{std::min(scope.graphSize.width, 64.0f), std::min(scope.graphSize.height, 64.0f)};
+    const CoreMaterialSizeF size = Mesh25BackdropOutputSize(scope);
+    scope.backdropRenderSize = size;
+    float draw[16]{};
+    CoreMaterialSizeF domain;
+    if (size.width < 1 || size.height < 1 || !ReadMesh25BackdropDomain(scope, draw, domain)) return false;
     CoreBackdropSizeU levels[kCoreBackdropFilterLevels]{};
     size_t pixels = 0;
-    const unsigned count = PlanCoreBackdropFilter(logical, size, levels, pixels);
+    const unsigned count = PlanMesh25BackdropFilter(logical, size, levels, pixels);
     if ((!count && (logical.width > 2 * size.width || logical.height > 2 * size.height)) ||
         scope.backdropPixels + pixels > kCoreBackdropFilterPixels) return false;
     const CoreBackdropRenderOptions options{2, 1, {}};
@@ -7706,13 +7769,13 @@ static bool TryRenderMesh25Backdrop(Mesh25MaterialScope& scope, void* captured, 
             current = next;
             input = filtered[level].input;
         }
-        CoreBackdropWarp warp;
+        Mesh25BackdropWarp warp;
         if (valid) scope.stage = L"ScreenSpaceMapping";
         if (valid && PlanMesh25BackdropWarp(scope, captured, desktop, metadata, allocation, size, factorX, factorY, count != 0, warp, coverage))
         {
             scope.stage = L"ScreenSpaceRender";
-            bound = DrawMesh25BackdropBitmap(scope, tag, display, size, scope.graphSize, input,
-                warp.rectangles, warp.sampling, kCoreBackdropWarpTiles, source, rendered);
+            bound = DrawMesh25BackdropBitmap(scope, tag, display, size, domain, input,
+                warp.rectangles, warp.sampling, kMesh25BackdropWarpTiles, source, rendered);
         }
         g_mesh25OptionsPop(scope.graphContext, true);
         Mesh25BackdropState after;
