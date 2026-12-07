@@ -2,7 +2,7 @@
 // @id              wobbly-windows
 // @name            Wobbly Windows
 // @description     The classic Compiz/KDE Plasma style Wobbly Windows effect for Windows 11!
-// @version         0.393
+// @version         0.394
 // @author          lalimatyus
 // @github          https://github.com/lalimatyus
 // @include         dwm.exe
@@ -3592,6 +3592,53 @@ static uintptr_t Mesh25UdwmRva(uintptr_t rva)
     const auto stamp = g_dwmModuleLayout.timeDateStamp;
     const auto size = g_dwmModuleLayout.sizeOfImage;
     if (stamp == 0x240E386A && size == 0x142000) return rva;
+    if (stamp == 0x2EA6D2FA && size == 0x13F000)
+    {
+        switch (rva)
+        {
+            case 0xA948: return 0x55E38;
+            case 0xA9AC: return 0x55E9C;
+            case 0xA9B8: return 0x55EA8;
+            case 0xAA7C: return 0x55F6C;
+            case 0x147A8: return 0x37204;
+            case 0x14E79: return 0x36A59;
+            case 0x14E82: return 0x36A62;
+            case 0x1506B: return 0x36C4B;
+            case 0x15DFC: return 0xB784;
+            case 0x15EC7: return 0xB84F;
+            case 0x16AA3: return 0x3759B;
+            case 0x1BB70: return 0x238F0;
+            case 0x1CFB0: return 0x24D30;
+            case 0x1CFB4: return 0x24D34;
+            case 0x252AC: return 0xFC1C;
+            case 0x25448: return 0xFDB8;
+            case 0x26AC0: return 0x11440;
+            case 0x27380: return 0x11D00;
+            case 0x273D2: return 0x11D52;
+            case 0x294EC: return 0x13E6C;
+            case 0x3DFDC: return 0x29A40;
+            case 0x3F810: return 0x2B04C;
+            case 0x40394: return 0x2BD24;
+            case 0x403A7: return 0x2BD37;
+            case 0x40410: return 0x2BDA0;
+            case 0x41783: return 0x2D153;
+            case 0x417FC: return 0x2D1CC;
+            case 0x683A8: return 0x6A2E8;
+            case 0x69330: return 0x6BB90;
+            case 0x73488: return 0x7382C;
+            case 0xA935C: return 0xA8A9C;
+            case 0xA937B: return 0xA8ABB;
+            case 0xA9444: return 0xA8B84;
+            case 0xF86A8: return 0xF5188;
+            case 0xF8790: return 0xF52A0;
+            case 0xF9E70: return 0xF5B78;
+            case 0xFA3F8: return 0xF7318;
+            case 0xFAA00: return 0xF7AA0;
+            case 0xFBF10: return 0xF8F28;
+            case 0x123C10: return 0x120AF0;
+            default: return 0;
+        }
+    }
     if (stamp != 0x8A81DB9E || size != 0x150000) return 0;
     switch (rva)
     {
@@ -3646,6 +3693,42 @@ static uintptr_t Mesh25CoreRva(uintptr_t rva)
     const auto stamp = headers->FileHeader.TimeDateStamp;
     const auto size = headers->OptionalHeader.SizeOfImage;
     if (stamp == 0x9A1AF3BA && size == 0x443000) return rva;
+    if (stamp == 0xDA621E8A && size == 0x42E000)
+    {
+        switch (rva)
+        {
+            case 0x79A9: return 0x1D3E79;
+            case 0x98F8: return 0x16688;
+            case 0xAE38: return 0x17BC8;
+            case 0x1CC60: return 0x28070;
+            case 0x66680: return 0xA9520;
+            case 0x95918: return 0x13018;
+            case 0xA4224: return 0x42CF4;
+            case 0xD1C48: return 0x71088;
+            case 0x113FC0: return 0xDC5E0;
+            case 0x11F8F0: return 0xAFF10;
+            case 0x136E10: return 0xC60A0;
+            case 0x13ACE0: return 0xED7F0;
+            case 0x19AED0: return 0x1A02C0;
+            case 0x1C7270: return 0x1CC3C0;
+            case 0x1C72C0: return 0x1CC410;
+            case 0x1DDA12: return 0x1E2432;
+            case 0x1FA5E0: return 0x1FCCB0;
+            case 0x1FA6C3: return 0x1FCD93;
+            case 0x21517F: return 0x216BAF;
+            case 0x2F5000: return 0x2FB308;
+            case 0x2F5050: return 0x2FB358;
+            case 0x2F5420: return 0x2FB208;
+            case 0x2F7F08: return 0x2F7740;
+            case 0x2F8890: return 0x2F5E30;
+            case 0x2FF978: return 0x2FFD88;
+            case 0x300D60: return 0x2FCEE0;
+            case 0xA441F: return 0x42EEF;
+            case 0x99A0: return 0x16730;
+            case 0x99D9: return 0x16769;
+            default: return 0;
+        }
+    }
     if (stamp != 0x4270570C || size != 0x484000) return 0;
     switch (rva)
     {
@@ -3679,6 +3762,72 @@ static uintptr_t Mesh25CoreRva(uintptr_t rva)
     }
 }
 
+// Addresses are accepted only for native images checked against their PDBs.
+static uintptr_t Mesh25BackendRva(uintptr_t rva)
+{
+    const auto* nt = ReadDwmImageHeaders(GetModuleHandleW(L"dwmcore.dll"));
+    if (!nt) return 0;
+    if (nt->FileHeader.TimeDateStamp == 0x4270570C && nt->OptionalHeader.SizeOfImage == 0x484000) return rva;
+    if (nt->FileHeader.TimeDateStamp != 0xDA621E8A || nt->OptionalHeader.SizeOfImage != 0x42E000) return 0;
+    switch (rva)
+    {
+            case 0x1FE18: return 0xC5610;
+            case 0x1FE93: return 0xC568C;
+            case 0x1FEC6: return 0xC56BF;
+            case 0x1FECD: return 0xC56C6;
+            case 0x2237C: return 0x42D41;
+            case 0x2245F: return 0x42E22;
+            case 0x547B0: return 0x463F0;
+            case 0x8CE90: return 0x31D10;
+            case 0x8CED9: return 0x31D59;
+            case 0x91F10: return 0x141F0;
+            case 0xBB814: return 0x73238;
+            case 0x105420: return 0x17BF0;
+            case 0x1054B3: return 0x17C83;
+            case 0x105526: return 0x17CF9;
+            case 0x1066C4: return 0x190E4;
+            case 0x10B667: return 0x1D3E8E;
+            case 0x10C670: return 0x2A580;
+            case 0x10C6FF: return 0x2A60F;
+            case 0x10C708: return 0x2A618;
+            case 0x10CE80: return 0x2AC10;
+            case 0x10D090: return 0x2AE20;
+            case 0x10D094: return 0x2AE24;
+            case 0x10D0C8: return 0x2AE58;
+            case 0x10D0DA: return 0x2AE6A;
+            case 0x10D0EC: return 0x2AE7C;
+            case 0x14D8F0: return 0x13C8D0;
+            case 0x14F5A0: return 0x166520;
+            case 0x1571D5: return 0x87979;
+            case 0x157231: return 0x879D0;
+            case 0x177BE8: return 0x1D3B4C;
+            case 0x177CEA: return 0x1D3C53;
+            case 0x177DB5: return 0x1D3D1E;
+            case 0x179308: return 0x1F8CB8;
+            case 0x179317: return 0x1F8CC7;
+            case 0x17935B: return 0x1F8D0B;
+            case 0x179362: return 0x1F8D12;
+            case 0x188E58: return 0x240700;
+            case 0x188EBD: return 0x240765;
+            case 0x188ED1: return 0x240779;
+            case 0x188EED: return 0x240795;
+            case 0x1AD620: return 0xB760;
+            case 0x1BA8D0: return 0x28200;
+            case 0x1E2760: return 0x1C3150;
+            case 0x1FE220: return 0x1DCC60;
+            case 0x1FF0E0: return 0x1DCC80;
+            case 0x22D0F0: return 0x20B5E0;
+            case 0x235270: return 0x211EC0;
+            case 0x235277: return 0x211EC7;
+            case 0x3295B8: return 0x2FB458;
+            case 0x32DDE0: return 0x2F9480;
+            case 0x3341A0: return 0x303E18;
+            case 0x3C3398: return 0x37FB18;
+            case 0x44C900: return 0x3F8890;
+        default: return 0;
+    }
+}
+
 static void InitializeMesh25Renderer()
 {
     const auto* core = ReadDwmImageHeaders(GetModuleHandleW(L"dwmcore.dll"));
@@ -3688,7 +3837,10 @@ static void InitializeMesh25Renderer()
     const bool updatedPair = g_dwmModuleLayout.timeDateStamp == 0x8A81DB9E &&
         g_dwmModuleLayout.sizeOfImage == 0x150000 && core &&
         core->FileHeader.TimeDateStamp == 0x4270570C && core->OptionalHeader.SizeOfImage == 0x484000;
-    if (!originalPair && !updatedPair) return;
+    const bool insiderPair = g_dwmModuleLayout.timeDateStamp == 0x2EA6D2FA &&
+        g_dwmModuleLayout.sizeOfImage == 0x13F000 && core &&
+        core->FileHeader.TimeDateStamp == 0xDA621E8A && core->OptionalHeader.SizeOfImage == 0x42E000;
+    if (!originalPair && !updatedPair && !insiderPair) return;
 
     const WindhawkUtils::SYMBOL_HOOK udwmDllCaptureHooks[] = {
         {{L"public: static long __cdecl CapturedWindowRepresentation::Create("
@@ -7015,8 +7167,7 @@ static void InitializeMesh25DrawObserver()
 {
     HMODULE core = GetModuleHandleW(L"dwmcore.dll");
     const auto* nt = ReadDwmImageHeaders(core);
-    if (!nt || nt->FileHeader.TimeDateStamp != 0x4270570C ||
-        nt->OptionalHeader.SizeOfImage != 0x484000) return;
+    if (!nt || !Mesh25BackendRva(0x188E58)) return;
     const auto base = reinterpret_cast<uintptr_t>(core);
     Mesh25Draw_t modern = nullptr, legacy = nullptr;
     void* bitmapGetter = nullptr;
@@ -7040,7 +7191,7 @@ static void InitializeMesh25DrawObserver()
     WindhawkUtils::HookSymbols(core, dwmcoreDllDrawObserverHooks, ARRAYSIZE(dwmcoreDllDrawObserverHooks));
     const auto matches = [base](uintptr_t rva, const auto& bytes)
     {
-        const auto* code = reinterpret_cast<const BYTE*>(base + rva);
+        const auto* code = reinterpret_cast<const BYTE*>(base + Mesh25BackendRva(rva));
         return IsReadableMemory(code, sizeof(bytes)) && !std::memcmp(code, bytes, sizeof(bytes));
     };
     constexpr BYTE modernPrefix[] = {0x48,0x8B,0xC4,0x55,0x53,0x56,0x57,0x41,0x55,0x41,0x56,0x41,0x57};
@@ -7048,12 +7199,12 @@ static void InitializeMesh25DrawObserver()
     constexpr BYTE positionSpan[] = {0x48,0x8B,0x4B,0x68,0x48,0x39,0x4B,0x60};
     constexpr BYTE textureSpan[] = {0x48,0x8B,0x83,0x80,0x00,0x00,0x00,0x48,0x2B,0x43,0x78};
     constexpr BYTE indexSpan[] = {0x48,0x8D,0xBB,0x90,0x00,0x00,0x00,0x48,0x8B,0x47,0x08};
-    const bool layout = reinterpret_cast<uintptr_t>(g_mesh25ModernGeometryVtable) == base + 0x3341A0 &&
+    const bool layout = reinterpret_cast<uintptr_t>(g_mesh25ModernGeometryVtable) == base + Mesh25BackendRva(0x3341A0) &&
         matches(0x188ED1, positionSpan) && matches(0x188EED, textureSpan) && matches(0x188EBD, indexSpan);
-    const bool modernReady = layout && reinterpret_cast<uintptr_t>(modern) == base + 0x188E58 &&
+    const bool modernReady = layout && reinterpret_cast<uintptr_t>(modern) == base + Mesh25BackendRva(0x188E58) &&
         matches(0x188E58, modernPrefix) &&
         WindhawkUtils::SetFunctionHook(modern, Mesh25ModernDrawHook, &g_mesh25ModernDrawOriginal);
-    const bool legacyReady = reinterpret_cast<uintptr_t>(legacy) == base + 0x1BA8D0 &&
+    const bool legacyReady = reinterpret_cast<uintptr_t>(legacy) == base + Mesh25BackendRva(0x1BA8D0) &&
         matches(0x1BA8D0, legacyPrefix) &&
         WindhawkUtils::SetFunctionHook(legacy, Mesh25LegacyDrawHook, &g_mesh25LegacyDrawOriginal);
     constexpr BYTE getter[] = {0x8B,0xC2,0x48,0x8D,0x04,0x40,0x48,0x8D,0x40,0x02,0x48,0x8D,0x04,0xC1,0xC3};
@@ -7061,12 +7212,12 @@ static void InitializeMesh25DrawObserver()
     constexpr BYTE bitmapSize[] = {0x40,0x53,0x48,0x83,0xEC,0x20,0x48,0x8B,0x49,0x08};
     constexpr BYTE dirtyEntry[] = {0x48,0x89,0x5C,0x24,0x10,0x48,0x89,0x74,0x24,0x18};
     g_mesh25ModernSourceReady = modernReady &&
-        reinterpret_cast<uintptr_t>(g_mesh25CommonEffectVtable) == base + 0x32DDE0 &&
-        reinterpret_cast<uintptr_t>(g_mesh25BitmapRealizationVtable) == base + 0x3295B8 &&
-        reinterpret_cast<uintptr_t>(bitmapGetter) == base + 0x14F5A0 && matches(0x14F5A0, getter) &&
+        reinterpret_cast<uintptr_t>(g_mesh25CommonEffectVtable) == base + Mesh25BackendRva(0x32DDE0) &&
+        reinterpret_cast<uintptr_t>(g_mesh25BitmapRealizationVtable) == base + Mesh25BackendRva(0x3295B8) &&
+        reinterpret_cast<uintptr_t>(bitmapGetter) == base + Mesh25BackendRva(0x14F5A0) && matches(0x14F5A0, getter) &&
         matches(0x10B667, realizationField) &&
-        reinterpret_cast<uintptr_t>(g_mesh25BitmapSize) == base + 0x1AD620 && matches(0x1AD620, bitmapSize) &&
-        reinterpret_cast<uintptr_t>(g_mesh25MarkDirty) == base + 0x1066C4 && matches(0x1066C4, dirtyEntry);
+        reinterpret_cast<uintptr_t>(g_mesh25BitmapSize) == base + Mesh25BackendRva(0x1AD620) && matches(0x1AD620, bitmapSize) &&
+        reinterpret_cast<uintptr_t>(g_mesh25MarkDirty) == base + Mesh25BackendRva(0x1066C4) && matches(0x1066C4, dirtyEntry);
     Wh_Log(L"MESH 25H2 DRAW OBSERVER: modern=%d legacy=%d sourceBinding=%d exactGeometry=1",
            modernReady, legacyReady, g_mesh25ModernSourceReady);
 }
@@ -7877,9 +8028,10 @@ static void InitializeMesh25BackdropRenderer()
 {
     HMODULE core = GetModuleHandleW(L"dwmcore.dll");
     const auto* nt = ReadDwmImageHeaders(core);
-    if (!nt || nt->FileHeader.TimeDateStamp != 0x4270570C || nt->OptionalHeader.SizeOfImage != 0x484000 ||
+    if (!nt || !Mesh25BackendRva(0x188E58) ||
         !g_mesh25ModernSourceReady) return;
     const auto base = reinterpret_cast<uintptr_t>(core);
+    const bool insider = nt->FileHeader.TimeDateStamp == 0xDA621E8A;
     CoreRenderSubgraphs_t graph = nullptr;
     const WindhawkUtils::SYMBOL_HOOK dwmcoreDllBackdropHooks[] = {
         {{L"public: static long __cdecl CBackdropVisualImage::Create(class CComposition *,class CVisual const *,class CVisualTreePath const &,bool,class CBackdropVisualImage * *)"}, &g_mesh25BackdropCreate, nullptr, true},
@@ -7902,140 +8054,145 @@ static void InitializeMesh25BackdropRenderer()
     };
     WindhawkUtils::HookSymbols(core, dwmcoreDllBackdropHooks, ARRAYSIZE(dwmcoreDllBackdropHooks));
     bool ready =
-        reinterpret_cast<uintptr_t>(g_mesh25BackdropCreate) == base + 0x177BE8 &&
-        reinterpret_cast<uintptr_t>(g_mesh25BackdropValidate) == base + 0x105420 &&
-        reinterpret_cast<uintptr_t>(g_mesh25BackdropRegister) == base + 0x179308 &&
-        reinterpret_cast<uintptr_t>(g_mesh25BackdropPush) == base + 0xBB814 &&
-        reinterpret_cast<uintptr_t>(g_mesh25BackdropPop) == base + 0x8CE90 &&
-        reinterpret_cast<uintptr_t>(g_mesh25TransformPush) == base + 0x91F10 &&
-        reinterpret_cast<uintptr_t>(g_mesh25TransformPop) == base + 0x10D090 &&
-        reinterpret_cast<uintptr_t>(g_mesh25Identity) == base + 0x44C900 &&
-        reinterpret_cast<uintptr_t>(g_mesh25BackdropFill) == base + 0x547B0 &&
-        reinterpret_cast<uintptr_t>(g_mesh25InputConstruct) == base + 0x1FE220 &&
-        reinterpret_cast<uintptr_t>(g_mesh25BitmapConstruct) == base + 0x14D8F0 &&
-        reinterpret_cast<uintptr_t>(g_mesh25GetTag) == base + 0x235270 &&
-        reinterpret_cast<uintptr_t>(g_mesh25TargetInfo) == base + 0x1FF0E0 &&
-        reinterpret_cast<uintptr_t>(g_mesh25OptionsPush) == base + 0x10C670 &&
-        reinterpret_cast<uintptr_t>(g_mesh25OptionsPop) == base + 0x10CE80 &&
-        reinterpret_cast<uintptr_t>(graph) == base + 0x1FE18 &&
+        reinterpret_cast<uintptr_t>(g_mesh25BackdropCreate) == base + Mesh25BackendRva(0x177BE8) &&
+        reinterpret_cast<uintptr_t>(g_mesh25BackdropValidate) == base + Mesh25BackendRva(0x105420) &&
+        reinterpret_cast<uintptr_t>(g_mesh25BackdropRegister) == base + Mesh25BackendRva(0x179308) &&
+        reinterpret_cast<uintptr_t>(g_mesh25BackdropPush) == base + Mesh25BackendRva(0xBB814) &&
+        reinterpret_cast<uintptr_t>(g_mesh25BackdropPop) == base + Mesh25BackendRva(0x8CE90) &&
+        reinterpret_cast<uintptr_t>(g_mesh25TransformPush) == base + Mesh25BackendRva(0x91F10) &&
+        reinterpret_cast<uintptr_t>(g_mesh25TransformPop) == base + Mesh25BackendRva(0x10D090) &&
+        reinterpret_cast<uintptr_t>(g_mesh25Identity) == base + Mesh25BackendRva(0x44C900) &&
+        reinterpret_cast<uintptr_t>(g_mesh25BackdropFill) == base + Mesh25BackendRva(0x547B0) &&
+        reinterpret_cast<uintptr_t>(g_mesh25InputConstruct) == base + Mesh25BackendRva(0x1FE220) &&
+        reinterpret_cast<uintptr_t>(g_mesh25BitmapConstruct) == base + Mesh25BackendRva(0x14D8F0) &&
+        reinterpret_cast<uintptr_t>(g_mesh25GetTag) == base + Mesh25BackendRva(0x235270) &&
+        reinterpret_cast<uintptr_t>(g_mesh25TargetInfo) == base + Mesh25BackendRva(0x1FF0E0) &&
+        reinterpret_cast<uintptr_t>(g_mesh25OptionsPush) == base + Mesh25BackendRva(0x10C670) &&
+        reinterpret_cast<uintptr_t>(g_mesh25OptionsPop) == base + Mesh25BackendRva(0x10CE80) &&
+        reinterpret_cast<uintptr_t>(graph) == base + Mesh25BackendRva(0x1FE18) &&
         IsReadableMemory(g_mesh25Identity, 0x44);
     constexpr BYTE bytesBB814[] = {0x48,0x89,0x5C,0x24,0x20,0x55,0x56,0x57};
-    ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + 0xBB814), sizeof(bytesBB814)) &&
-        !std::memcmp(reinterpret_cast<void*>(base + 0xBB814), bytesBB814, sizeof(bytesBB814));
+    ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + Mesh25BackendRva(0xBB814)), sizeof(bytesBB814)) &&
+        !std::memcmp(reinterpret_cast<void*>(base + Mesh25BackendRva(0xBB814)), bytesBB814, sizeof(bytesBB814));
     constexpr BYTE bytes8CE90[] = {0x40,0x53,0x48,0x83,0xEC,0x30,0x8B,0x81};
-    ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + 0x8CE90), sizeof(bytes8CE90)) &&
-        !std::memcmp(reinterpret_cast<void*>(base + 0x8CE90), bytes8CE90, sizeof(bytes8CE90));
+    ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + Mesh25BackendRva(0x8CE90)), sizeof(bytes8CE90)) &&
+        !std::memcmp(reinterpret_cast<void*>(base + Mesh25BackendRva(0x8CE90)), bytes8CE90, sizeof(bytes8CE90));
     constexpr BYTE bytes91F10[] = {0x48,0x89,0x5C,0x24,0x08,0x48,0x89,0x6C};
-    ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + 0x91F10), sizeof(bytes91F10)) &&
-        !std::memcmp(reinterpret_cast<void*>(base + 0x91F10), bytes91F10, sizeof(bytes91F10));
+    constexpr BYTE insider_bytes91F10[] = {0x48,0x89,0x5C,0x24,0x10,0x48,0x89,0x6C};
+    ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + Mesh25BackendRva(0x91F10)), sizeof(bytes91F10)) &&
+        !std::memcmp(reinterpret_cast<void*>(base + Mesh25BackendRva(0x91F10)), insider ? insider_bytes91F10 : bytes91F10, sizeof(bytes91F10));
     constexpr BYTE bytes10D090[] = {0x84,0xD2,0x74,0x46,0x8B,0x81,0x10,0x01};
-    ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + 0x10D090), sizeof(bytes10D090)) &&
-        !std::memcmp(reinterpret_cast<void*>(base + 0x10D090), bytes10D090, sizeof(bytes10D090));
+    ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + Mesh25BackendRva(0x10D090)), sizeof(bytes10D090)) &&
+        !std::memcmp(reinterpret_cast<void*>(base + Mesh25BackendRva(0x10D090)), bytes10D090, sizeof(bytes10D090));
     constexpr BYTE bytes547B0[] = {0x4C,0x8B,0xDC,0x55,0x53,0x56,0x57,0x41};
-    ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + 0x547B0), sizeof(bytes547B0)) &&
-        !std::memcmp(reinterpret_cast<void*>(base + 0x547B0), bytes547B0, sizeof(bytes547B0));
+    ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + Mesh25BackendRva(0x547B0)), sizeof(bytes547B0)) &&
+        !std::memcmp(reinterpret_cast<void*>(base + Mesh25BackendRva(0x547B0)), bytes547B0, sizeof(bytes547B0));
     constexpr BYTE bytes1FE220[] = {0x33,0xC0,0x0F,0x57,0xC0,0x48,0x89,0x01};
-    ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + 0x1FE220), sizeof(bytes1FE220)) &&
-        !std::memcmp(reinterpret_cast<void*>(base + 0x1FE220), bytes1FE220, sizeof(bytes1FE220));
+    ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + Mesh25BackendRva(0x1FE220)), sizeof(bytes1FE220)) &&
+        !std::memcmp(reinterpret_cast<void*>(base + Mesh25BackendRva(0x1FE220)), bytes1FE220, sizeof(bytes1FE220));
     constexpr BYTE bytes235270[] = {0x48,0x8D,0x05,0x21,0xE1,0x18,0x00,0xC7};
-    ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + 0x235270), sizeof(bytes235270)) &&
-        !std::memcmp(reinterpret_cast<void*>(base + 0x235270), bytes235270, sizeof(bytes235270));
+    constexpr BYTE insider_bytes235270[] = {0x48,0x8D,0x05,0x51,0xDC,0x16,0x00,0xC7};
+    ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + Mesh25BackendRva(0x235270)), sizeof(bytes235270)) &&
+        !std::memcmp(reinterpret_cast<void*>(base + Mesh25BackendRva(0x235270)), insider ? insider_bytes235270 : bytes235270, sizeof(bytes235270));
     constexpr BYTE bytes1FF0E0[] = {0x48,0x8D,0x41,0x20,0xC3};
-    ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + 0x1FF0E0), sizeof(bytes1FF0E0)) &&
-        !std::memcmp(reinterpret_cast<void*>(base + 0x1FF0E0), bytes1FF0E0, sizeof(bytes1FF0E0));
+    ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + Mesh25BackendRva(0x1FF0E0)), sizeof(bytes1FF0E0)) &&
+        !std::memcmp(reinterpret_cast<void*>(base + Mesh25BackendRva(0x1FF0E0)), bytes1FF0E0, sizeof(bytes1FF0E0));
     constexpr BYTE bytes10C670[] = {0x48,0x89,0x5C,0x24,0x08,0x48,0x89,0x6C};
-    ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + 0x10C670), sizeof(bytes10C670)) &&
-        !std::memcmp(reinterpret_cast<void*>(base + 0x10C670), bytes10C670, sizeof(bytes10C670));
+    ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + Mesh25BackendRva(0x10C670)), sizeof(bytes10C670)) &&
+        !std::memcmp(reinterpret_cast<void*>(base + Mesh25BackendRva(0x10C670)), bytes10C670, sizeof(bytes10C670));
     constexpr BYTE bytes10CE80[] = {0x48,0x83,0xEC,0x28,0x33,0xC0,0x0F,0x57};
-    ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + 0x10CE80), sizeof(bytes10CE80)) &&
-        !std::memcmp(reinterpret_cast<void*>(base + 0x10CE80), bytes10CE80, sizeof(bytes10CE80));
+    ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + Mesh25BackendRva(0x10CE80)), sizeof(bytes10CE80)) &&
+        !std::memcmp(reinterpret_cast<void*>(base + Mesh25BackendRva(0x10CE80)), bytes10CE80, sizeof(bytes10CE80));
     constexpr BYTE bytes1FE18[] = {0x48,0x8B,0xC4,0x55,0x53,0x56,0x57,0x41};
-    ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + 0x1FE18), sizeof(bytes1FE18)) &&
-        !std::memcmp(reinterpret_cast<void*>(base + 0x1FE18), bytes1FE18, sizeof(bytes1FE18));
+    ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + Mesh25BackendRva(0x1FE18)), sizeof(bytes1FE18)) &&
+        !std::memcmp(reinterpret_cast<void*>(base + Mesh25BackendRva(0x1FE18)), bytes1FE18, sizeof(bytes1FE18));
     constexpr BYTE bytes1FE93[] = {0x8B,0x82,0x28,0x01,0x00,0x00};
-    ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + 0x1FE93), sizeof(bytes1FE93)) &&
-        !std::memcmp(reinterpret_cast<void*>(base + 0x1FE93), bytes1FE93, sizeof(bytes1FE93));
+    ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + Mesh25BackendRva(0x1FE93)), sizeof(bytes1FE93)) &&
+        !std::memcmp(reinterpret_cast<void*>(base + Mesh25BackendRva(0x1FE93)), bytes1FE93, sizeof(bytes1FE93));
     constexpr BYTE bytes1FEC6[] = {0x49,0x8B,0x86,0x20,0x01,0x00,0x00};
-    ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + 0x1FEC6), sizeof(bytes1FEC6)) &&
-        !std::memcmp(reinterpret_cast<void*>(base + 0x1FEC6), bytes1FEC6, sizeof(bytes1FEC6));
+    ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + Mesh25BackendRva(0x1FEC6)), sizeof(bytes1FEC6)) &&
+        !std::memcmp(reinterpret_cast<void*>(base + Mesh25BackendRva(0x1FEC6)), bytes1FEC6, sizeof(bytes1FEC6));
     constexpr BYTE bytes1FECD[] = {0x48,0x6B,0xD1,0x44};
-    ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + 0x1FECD), sizeof(bytes1FECD)) &&
-        !std::memcmp(reinterpret_cast<void*>(base + 0x1FECD), bytes1FECD, sizeof(bytes1FECD));
+    ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + Mesh25BackendRva(0x1FECD)), sizeof(bytes1FECD)) &&
+        !std::memcmp(reinterpret_cast<void*>(base + Mesh25BackendRva(0x1FECD)), bytes1FECD, sizeof(bytes1FECD));
     constexpr BYTE bytes10D094[] = {0x8B,0x81,0x10,0x01,0x00,0x00};
-    ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + 0x10D094), sizeof(bytes10D094)) &&
-        !std::memcmp(reinterpret_cast<void*>(base + 0x10D094), bytes10D094, sizeof(bytes10D094));
+    ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + Mesh25BackendRva(0x10D094)), sizeof(bytes10D094)) &&
+        !std::memcmp(reinterpret_cast<void*>(base + Mesh25BackendRva(0x10D094)), bytes10D094, sizeof(bytes10D094));
     constexpr BYTE bytes10D0C8[] = {0x8B,0x81,0x58,0x01,0x00,0x00};
-    ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + 0x10D0C8), sizeof(bytes10D0C8)) &&
-        !std::memcmp(reinterpret_cast<void*>(base + 0x10D0C8), bytes10D0C8, sizeof(bytes10D0C8));
+    ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + Mesh25BackendRva(0x10D0C8)), sizeof(bytes10D0C8)) &&
+        !std::memcmp(reinterpret_cast<void*>(base + Mesh25BackendRva(0x10D0C8)), bytes10D0C8, sizeof(bytes10D0C8));
     constexpr BYTE bytes10D0DA[] = {0x8B,0x81,0x28,0x01,0x00,0x00};
-    ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + 0x10D0DA), sizeof(bytes10D0DA)) &&
-        !std::memcmp(reinterpret_cast<void*>(base + 0x10D0DA), bytes10D0DA, sizeof(bytes10D0DA));
+    ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + Mesh25BackendRva(0x10D0DA)), sizeof(bytes10D0DA)) &&
+        !std::memcmp(reinterpret_cast<void*>(base + Mesh25BackendRva(0x10D0DA)), bytes10D0DA, sizeof(bytes10D0DA));
     constexpr BYTE bytes10D0EC[] = {0x8B,0x81,0x40,0x01,0x00,0x00};
-    ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + 0x10D0EC), sizeof(bytes10D0EC)) &&
-        !std::memcmp(reinterpret_cast<void*>(base + 0x10D0EC), bytes10D0EC, sizeof(bytes10D0EC));
+    ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + Mesh25BackendRva(0x10D0EC)), sizeof(bytes10D0EC)) &&
+        !std::memcmp(reinterpret_cast<void*>(base + Mesh25BackendRva(0x10D0EC)), bytes10D0EC, sizeof(bytes10D0EC));
     constexpr BYTE bytes8CED9[] = {0x8B,0x93,0x80,0x01,0x00,0x00};
-    ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + 0x8CED9), sizeof(bytes8CED9)) &&
-        !std::memcmp(reinterpret_cast<void*>(base + 0x8CED9), bytes8CED9, sizeof(bytes8CED9));
+    ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + Mesh25BackendRva(0x8CED9)), sizeof(bytes8CED9)) &&
+        !std::memcmp(reinterpret_cast<void*>(base + Mesh25BackendRva(0x8CED9)), bytes8CED9, sizeof(bytes8CED9));
     constexpr BYTE bytes10C6FF[] = {0x8B,0x83,0xF0,0x00,0x00,0x00};
-    ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + 0x10C6FF), sizeof(bytes10C6FF)) &&
-        !std::memcmp(reinterpret_cast<void*>(base + 0x10C6FF), bytes10C6FF, sizeof(bytes10C6FF));
+    ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + Mesh25BackendRva(0x10C6FF)), sizeof(bytes10C6FF)) &&
+        !std::memcmp(reinterpret_cast<void*>(base + Mesh25BackendRva(0x10C6FF)), bytes10C6FF, sizeof(bytes10C6FF));
     constexpr BYTE bytes10C708[] = {0x8B,0x8B,0xD8,0x02,0x00,0x00};
-    ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + 0x10C708), sizeof(bytes10C708)) &&
-        !std::memcmp(reinterpret_cast<void*>(base + 0x10C708), bytes10C708, sizeof(bytes10C708));
+    ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + Mesh25BackendRva(0x10C708)), sizeof(bytes10C708)) &&
+        !std::memcmp(reinterpret_cast<void*>(base + Mesh25BackendRva(0x10C708)), bytes10C708, sizeof(bytes10C708));
     constexpr BYTE bytes2237C[] = {0x48,0x8D,0x8B,0x54,0x08,0x00,0x00};
-    ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + 0x2237C), sizeof(bytes2237C)) &&
-        !std::memcmp(reinterpret_cast<void*>(base + 0x2237C), bytes2237C, sizeof(bytes2237C));
+    ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + Mesh25BackendRva(0x2237C)), sizeof(bytes2237C)) &&
+        !std::memcmp(reinterpret_cast<void*>(base + Mesh25BackendRva(0x2237C)), bytes2237C, sizeof(bytes2237C));
     constexpr BYTE bytes2245F[] = {0x0F,0x10,0x83,0x28,0x08,0x00,0x00};
-    ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + 0x2245F), sizeof(bytes2245F)) &&
-        !std::memcmp(reinterpret_cast<void*>(base + 0x2245F), bytes2245F, sizeof(bytes2245F));
+    ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + Mesh25BackendRva(0x2245F)), sizeof(bytes2245F)) &&
+        !std::memcmp(reinterpret_cast<void*>(base + Mesh25BackendRva(0x2245F)), bytes2245F, sizeof(bytes2245F));
     constexpr BYTE bytes235277[] = {0xC7,0x42,0x08,0x19,0x00,0x00,0x00};
-    ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + 0x235277), sizeof(bytes235277)) &&
-        !std::memcmp(reinterpret_cast<void*>(base + 0x235277), bytes235277, sizeof(bytes235277));
+    ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + Mesh25BackendRva(0x235277)), sizeof(bytes235277)) &&
+        !std::memcmp(reinterpret_cast<void*>(base + Mesh25BackendRva(0x235277)), bytes235277, sizeof(bytes235277));
     constexpr BYTE capture177BE8[] = {0x48,0x8B,0xC4,0x48,0x89,0x58,0x08,0x48};
-    ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + 0x177BE8), sizeof(capture177BE8)) &&
-        !std::memcmp(reinterpret_cast<void*>(base + 0x177BE8), capture177BE8, sizeof(capture177BE8));
+    ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + Mesh25BackendRva(0x177BE8)), sizeof(capture177BE8)) &&
+        !std::memcmp(reinterpret_cast<void*>(base + Mesh25BackendRva(0x177BE8)), capture177BE8, sizeof(capture177BE8));
     constexpr BYTE capture105420[] = {0x40,0x53,0x56,0x41,0x54,0x41,0x55,0x41,0x56};
-    ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + 0x105420), sizeof(capture105420)) &&
-        !std::memcmp(reinterpret_cast<void*>(base + 0x105420), capture105420, sizeof(capture105420));
+    ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + Mesh25BackendRva(0x105420)), sizeof(capture105420)) &&
+        !std::memcmp(reinterpret_cast<void*>(base + Mesh25BackendRva(0x105420)), capture105420, sizeof(capture105420));
     constexpr BYTE capture179308[] = {0x48,0x89,0x5C,0x24,0x08,0x48,0x89,0x74};
-    ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + 0x179308), sizeof(capture179308)) &&
-        !std::memcmp(reinterpret_cast<void*>(base + 0x179308), capture179308, sizeof(capture179308));
+    ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + Mesh25BackendRva(0x179308)), sizeof(capture179308)) &&
+        !std::memcmp(reinterpret_cast<void*>(base + Mesh25BackendRva(0x179308)), capture179308, sizeof(capture179308));
     constexpr BYTE capture177CEA[] = {0x4C,0x89,0x9F,0xE8,0x07,0x00,0x00};
-    ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + 0x177CEA), sizeof(capture177CEA)) &&
-        !std::memcmp(reinterpret_cast<void*>(base + 0x177CEA), capture177CEA, sizeof(capture177CEA));
+    constexpr BYTE insider_capture177CEA[] = {0x48,0x89,0x9E,0xE8,0x07,0x00,0x00};
+    ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + Mesh25BackendRva(0x177CEA)), sizeof(capture177CEA)) &&
+        !std::memcmp(reinterpret_cast<void*>(base + Mesh25BackendRva(0x177CEA)), insider ? insider_capture177CEA : capture177CEA, sizeof(capture177CEA));
     constexpr BYTE capture177DB5[] = {0x88,0x87,0x9A,0x08,0x00,0x00};
-    ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + 0x177DB5), sizeof(capture177DB5)) &&
-        !std::memcmp(reinterpret_cast<void*>(base + 0x177DB5), capture177DB5, sizeof(capture177DB5));
+    constexpr BYTE insider_capture177DB5[] = {0x88,0x86,0x9A,0x08,0x00,0x00};
+    ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + Mesh25BackendRva(0x177DB5)), sizeof(capture177DB5)) &&
+        !std::memcmp(reinterpret_cast<void*>(base + Mesh25BackendRva(0x177DB5)), insider ? insider_capture177DB5 : capture177DB5, sizeof(capture177DB5));
     constexpr BYTE capture1054B3[] = {0x4C,0x39,0x99,0x88,0x00,0x00,0x00};
-    ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + 0x1054B3), sizeof(capture1054B3)) &&
-        !std::memcmp(reinterpret_cast<void*>(base + 0x1054B3), capture1054B3, sizeof(capture1054B3));
+    ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + Mesh25BackendRva(0x1054B3)), sizeof(capture1054B3)) &&
+        !std::memcmp(reinterpret_cast<void*>(base + Mesh25BackendRva(0x1054B3)), capture1054B3, sizeof(capture1054B3));
     constexpr BYTE capture105526[] = {0x41,0x0F,0x11,0x86,0x28,0x08,0x00,0x00};
-    ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + 0x105526), sizeof(capture105526)) &&
-        !std::memcmp(reinterpret_cast<void*>(base + 0x105526), capture105526, sizeof(capture105526));
+    ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + Mesh25BackendRva(0x105526)), sizeof(capture105526)) &&
+        !std::memcmp(reinterpret_cast<void*>(base + Mesh25BackendRva(0x105526)), capture105526, sizeof(capture105526));
     constexpr BYTE capture179317[] = {0x48,0x8B,0x99,0x90,0x00,0x00,0x00};
-    ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + 0x179317), sizeof(capture179317)) &&
-        !std::memcmp(reinterpret_cast<void*>(base + 0x179317), capture179317, sizeof(capture179317));
+    ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + Mesh25BackendRva(0x179317)), sizeof(capture179317)) &&
+        !std::memcmp(reinterpret_cast<void*>(base + Mesh25BackendRva(0x179317)), capture179317, sizeof(capture179317));
     constexpr BYTE capture17935B[] = {0x48,0x8B,0x87,0xF8,0x00,0x00,0x00};
-    ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + 0x17935B), sizeof(capture17935B)) &&
-        !std::memcmp(reinterpret_cast<void*>(base + 0x17935B), capture17935B, sizeof(capture17935B));
+    ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + Mesh25BackendRva(0x17935B)), sizeof(capture17935B)) &&
+        !std::memcmp(reinterpret_cast<void*>(base + Mesh25BackendRva(0x17935B)), capture17935B, sizeof(capture17935B));
     constexpr BYTE capture179362[] = {0x48,0x8B,0x48,0x18};
-    ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + 0x179362), sizeof(capture179362)) &&
-        !std::memcmp(reinterpret_cast<void*>(base + 0x179362), capture179362, sizeof(capture179362));
+    ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + Mesh25BackendRva(0x179362)), sizeof(capture179362)) &&
+        !std::memcmp(reinterpret_cast<void*>(base + Mesh25BackendRva(0x179362)), capture179362, sizeof(capture179362));
     // The native consumer adds eight before retaining and querying the bitmap size.
     constexpr BYTE targetUpcast[] = {0x48,0x8D,0x5E,0x08};
+    constexpr BYTE insider_targetUpcast[] = {0x49,0x8D,0x7E,0x08};
     constexpr BYTE realizationSize[] = {0x48,0x8B,0x40,0x20};
     constexpr BYTE bitmapConstruct[] = {0x40,0x53,0x48,0x83,0xEC,0x20,0x48,0x83,0x21,0x00};
-    ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + 0x1571D5), sizeof(targetUpcast)) &&
-        !std::memcmp(reinterpret_cast<void*>(base + 0x1571D5), targetUpcast, sizeof(targetUpcast)) &&
-        IsReadableMemory(reinterpret_cast<void*>(base + 0x157231), sizeof(realizationSize)) &&
-        !std::memcmp(reinterpret_cast<void*>(base + 0x157231), realizationSize, sizeof(realizationSize)) &&
+    ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + Mesh25BackendRva(0x1571D5)), sizeof(targetUpcast)) &&
+        !std::memcmp(reinterpret_cast<void*>(base + Mesh25BackendRva(0x1571D5)), insider ? insider_targetUpcast : targetUpcast, sizeof(targetUpcast)) &&
+        IsReadableMemory(reinterpret_cast<void*>(base + Mesh25BackendRva(0x157231)), sizeof(realizationSize)) &&
+        !std::memcmp(reinterpret_cast<void*>(base + Mesh25BackendRva(0x157231)), realizationSize, sizeof(realizationSize)) &&
         IsReadableMemory(reinterpret_cast<void*>(g_mesh25BitmapConstruct), sizeof(bitmapConstruct)) &&
         !std::memcmp(reinterpret_cast<void*>(g_mesh25BitmapConstruct), bitmapConstruct, sizeof(bitmapConstruct));
-    ready = ready && ReadPointerMember(g_mesh25ModernGeometryVtable, 8) == reinterpret_cast<void*>(base + 0x1E2760) &&
-        ReadPointerMember(g_mesh25ModernGeometryVtable, 16) == reinterpret_cast<void*>(base + 0x22D0F0);
-    ready = ready && ReadPointerMember(g_mesh25BackdropResourceVtable, 8) == reinterpret_cast<void*>(base + 0x1E2760) &&
-        ReadPointerMember(g_mesh25BackdropResourceVtable, 16) == reinterpret_cast<void*>(base + 0x22D0F0);
-    g_mesh25BackdropTagName = reinterpret_cast<void*>(base + 0x3C3398);
+    ready = ready && ReadPointerMember(g_mesh25ModernGeometryVtable, 8) == reinterpret_cast<void*>(base + Mesh25BackendRva(0x1E2760)) &&
+        ReadPointerMember(g_mesh25ModernGeometryVtable, 16) == reinterpret_cast<void*>(base + Mesh25BackendRva(0x22D0F0));
+    ready = ready && ReadPointerMember(g_mesh25BackdropResourceVtable, 8) == reinterpret_cast<void*>(base + Mesh25BackendRva(0x1E2760)) &&
+        ReadPointerMember(g_mesh25BackdropResourceVtable, 16) == reinterpret_cast<void*>(base + Mesh25BackendRva(0x22D0F0));
+    g_mesh25BackdropTagName = reinterpret_cast<void*>(base + Mesh25BackendRva(0x3C3398));
     ready = ready && WindhawkUtils::SetFunctionHook(graph, Mesh25SubgraphsHook, &g_mesh25SubgraphsOriginal);
     g_mesh25BackdropRenderReady.store(ready, std::memory_order_release);
     Wh_Log(L"MESH 25H2 SCREEN BACKDROP: ready=%d filtered=1 nativeGeometry=1 maxPasses=8", ready);
@@ -8081,9 +8238,10 @@ static bool InitializeMesh25AcrylicBridge()
         {{L"const CDesktopTreeData::`vftable'"}, &g_mesh25DesktopDataVtable, nullptr, true},
     };
     WindhawkUtils::HookSymbols(core, dwmcoreDllAcrylicHooks, ARRAYSIZE(dwmcoreDllAcrylicHooks));
-    const auto matches = [base](uintptr_t rva, const auto& bytes)
+    const bool insider = Mesh25CoreRva(0x98F8) == 0x16688;
+    const auto matches = [base, insider](uintptr_t rva, const auto& bytes)
     {
-        const auto* code = reinterpret_cast<const BYTE*>(base + rva);
+        const auto* code = reinterpret_cast<const BYTE*>(base + (insider ? Mesh25CoreRva(rva) : rva));
         return IsReadableMemory(code, sizeof(bytes)) && !std::memcmp(code, bytes, sizeof(bytes));
     };
     constexpr BYTE inputSize[] = {0x44,0x8D,0x42,0x70};
@@ -8099,7 +8257,19 @@ static bool InitializeMesh25AcrylicBridge()
         matches(0x104881, visualData) && matches(0x104891, updatedRegistry) &&
         matches(0x1048B1, imagePath) && matches(0x2257D, inputFlags) :
         matches(0xA441F, inputSize) && matches(0x99A0, contextPath) && matches(0x99D9, desktopRegistry);
-    const bool ready = fields &&
+    constexpr BYTE insider16729[] = {0x48,0x8B,0xB9,0x90,0x0C,0x00,0x00};
+    const bool check16729 = !insider || (IsReadableMemory(reinterpret_cast<void*>(base + 0x16729), sizeof(insider16729)) &&
+        !std::memcmp(reinterpret_cast<void*>(base + 0x16729), insider16729, sizeof(insider16729)));
+    constexpr BYTE insider16759[] = {0x4C,0x8D,0x9F,0x48,0x01,0x00,0x00};
+    const bool check16759 = !insider || (IsReadableMemory(reinterpret_cast<void*>(base + 0x16759), sizeof(insider16759)) &&
+        !std::memcmp(reinterpret_cast<void*>(base + 0x16759), insider16759, sizeof(insider16759)));
+    constexpr BYTE insider1678D[] = {0x4D,0x8B,0x82,0xF0,0x07,0x00,0x00,0x4D,0x8B,0x8A,0xF8,0x07,0x00,0x00};
+    const bool check1678D = !insider || (IsReadableMemory(reinterpret_cast<void*>(base + 0x1678D), sizeof(insider1678D)) &&
+        !std::memcmp(reinterpret_cast<void*>(base + 0x1678D), insider1678D, sizeof(insider1678D)));
+    constexpr BYTE insider42EBE[] = {0x66,0xC7,0x47,0x68,0x01,0x01,0xC6,0x47,0x6A,0x01};
+    const bool check42EBE = !insider || (IsReadableMemory(reinterpret_cast<void*>(base + 0x42EBE), sizeof(insider42EBE)) &&
+        !std::memcmp(reinterpret_cast<void*>(base + 0x42EBE), insider42EBE, sizeof(insider42EBE)));
+    const bool ready = fields && check16729 && check16759 && check1678D && check42EBE &&
         reinterpret_cast<uintptr_t>(draw) == base + Mesh25CoreRva(0x95918) &&
         reinterpret_cast<uintptr_t>(validate) == base + Mesh25CoreRva(0x98F8) &&
         reinterpret_cast<uintptr_t>(generate) == base + Mesh25CoreRva(0xA4224) &&
@@ -8339,7 +8509,10 @@ static void InitializeLiveMeshShellTransition()
         constexpr BYTE updatedCaller[] = {0x49,0x8D,0x4D,0x18,0xE8,0x3F,0x9B,0x05,0x00,0x84,0xC0,0x0F,0x84,0xC4,0xFE,0xFF,0xFF};
         constexpr BYTE updatedCompletion[] = {0xE8,0xF4,0xDE,0xFF,0xFF};
         const bool updated = g_dwmModuleLayout.timeDateStamp == 0x8A81DB9E;
-        const bool nativeBranch = updated ? matches(0x14E79, updatedCaller) && matches(0x1506B, updatedCompletion) :
+        constexpr BYTE insiderCaller[] = {0x49,0x8D,0x4D,0x18,0xE8,0xA2,0x07,0x00,0x00,0x84,0xC0,0x74,0x20};
+        constexpr BYTE insiderCompletion[] = {0xE8,0x34,0x5B,0xFD,0xFF};
+        const bool insider = g_dwmModuleLayout.timeDateStamp == 0x2EA6D2FA;
+        const bool nativeBranch = insider ? matches(0x14E79, insiderCaller) && matches(0x1506B, insiderCompletion) : updated ? matches(0x14E79, updatedCaller) && matches(0x1506B, updatedCompletion) :
             matches(0x14E79, caller) && matches(0x1506B, completion);
         const bool ready = matches(0x147A8, prefix) && nativeBranch && matches(0x15EC7, captureBounds) &&
             matches(0x16AA3, wrapper) && matches(0x15DFC, captureEntry) &&
@@ -14568,7 +14741,7 @@ BOOL Wh_ModInit()
     g_meshWindowTransitionsReady.store(meshReady, std::memory_order_release);
     const bool usingMesh = GetSettingsSnapshot().rendererMode == RendererMode::Mesh;
     g_coreBackdropEnabled.store(usingMesh && mesh23Ready, std::memory_order_release);
-    const wchar_t* stage = g_mesh25Ready ? L"ready-25H2" :
+    const wchar_t* stage = g_mesh25Ready ? (g_dwmModuleLayout.timeDateStamp == 0x2EA6D2FA ? L"ready-26H2" : L"ready-25H2") :
         !udwmSupported ? L"uDWM-build" : !coreSupported ? L"dwmcore-build" :
         !captureReady ? L"capture" : !materialsReady ? L"material" :
         !meshReady ? L"mesh-symbols" : L"ready";
