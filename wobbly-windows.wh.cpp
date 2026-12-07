@@ -2,7 +2,7 @@
 // @id              wobbly-windows
 // @name            Wobbly Windows
 // @description     The classic Compiz/KDE Plasma style Wobbly Windows effect for Windows 11!
-// @version         0.394
+// @version         0.395
 // @author          lalimatyus
 // @github          https://github.com/lalimatyus
 // @include         dwm.exe
@@ -4074,6 +4074,89 @@ CoreOwnedImageValidate_t g_coreOwnedImageValidateFunction = nullptr;
 CoreOwnedImageRelease_t g_coreOwnedImageReleaseFunction = nullptr;
 CoreOwnedStorageDestroy_t g_coreOwnedBitmapDestroyFunction = nullptr, g_coreOwnedInputDestroyFunction = nullptr;
 std::atomic_bool g_coreOwnedBackdropProbeReady = false;
+
+// CPU-side diagnostics only: no retained resources, GPU waits, or policy writes.
+struct MeshMaterialFrameTrace
+{
+    unsigned callbacks = 0, screen = 0, native = 0;
+    size_t sourcePixels = 0, scratchPixels = 0;
+    const wchar_t* fallback = L"None";
+};
+thread_local MeshMaterialFrameTrace* g_meshMaterialFrameTrace = nullptr;
+
+struct MeshMaterialTraceTotals
+{
+    HWND hwnd = nullptr;
+    bool modern = false;
+    ULONGLONG epoch = 0, loggedAt = 0;
+    unsigned frames = 0, missingBitmap = 0, noBackdropCallbacks = 0;
+    unsigned callbacks = 0, screen = 0, native = 0, unchanged = 0, epochs = 0;
+    size_t sourcePixels = 0, scratchPixels = 0;
+    double cpuMaxMs = 0;
+    const wchar_t* fallback = L"None";
+    void Flush()
+    {
+        if (!frames) return;
+        Wh_Log(L"MESH MATERIAL FRAMES: HWND=%p build=%s frames=%u missingBitmap=%u noBackdropCallbacks=%u "
+               L"inputs=%u screen=%u native=%u unchanged=%u epochs=%u cpuMaxMs=%.3f "
+               L"sourcePeak=%llu scratchPeak=%llu fallback=%s",
+               hwnd, modern ? L"24H2+" : L"23H2", frames, missingBitmap, noBackdropCallbacks,
+               callbacks, screen, native, unchanged, epochs, cpuMaxMs,
+               static_cast<unsigned long long>(sourcePixels), static_cast<unsigned long long>(scratchPixels), fallback);
+        const auto window = hwnd;
+        const auto version = modern;
+        const auto generation = epoch;
+        *this = {};
+        hwnd = window; modern = version; epoch = generation; loggedAt = GetTickCount64();
+    }
+};
+
+struct MeshMaterialCaptureTrace
+{
+    MeshMaterialFrameTrace frame;
+    MeshMaterialFrameTrace* previous = g_meshMaterialFrameTrace;
+    HWND hwnd;
+    ULONGLONG epoch;
+    bool modern, bitmapReady = false;
+    LARGE_INTEGER start{};
+    MeshMaterialCaptureTrace(HWND window, ULONGLONG generation, bool version)
+        : hwnd(window), epoch(generation), modern(version)
+    {
+        g_meshMaterialFrameTrace = hwnd ? &frame : nullptr;
+        if (hwnd) QueryPerformanceCounter(&start);
+    }
+    ~MeshMaterialCaptureTrace()
+    {
+        g_meshMaterialFrameTrace = previous;
+        if (!hwnd) return;
+        LARGE_INTEGER end{};
+        QueryPerformanceCounter(&end);
+        static const double frequency = [] {
+            LARGE_INTEGER value{};
+            return QueryPerformanceFrequency(&value) ? static_cast<double>(value.QuadPart) : 0.0;
+        }();
+        thread_local MeshMaterialTraceTotals totals;
+        if (totals.hwnd != hwnd || totals.modern != modern)
+        {
+            totals.Flush(); totals = {}; totals.hwnd = hwnd; totals.modern = modern;
+        }
+        ++totals.frames;
+        totals.missingBitmap += !bitmapReady;
+        totals.noBackdropCallbacks += frame.callbacks == 0;
+        totals.callbacks += frame.callbacks; totals.screen += frame.screen; totals.native += frame.native;
+        totals.unchanged += frame.callbacks - std::min(frame.callbacks, frame.screen + frame.native);
+        totals.epochs += epoch != totals.epoch;
+        totals.epoch = epoch;
+        totals.sourcePixels = std::max(totals.sourcePixels, frame.sourcePixels);
+        totals.scratchPixels = std::max(totals.scratchPixels, frame.scratchPixels);
+        if (frequency > 0 && start.QuadPart > 0 && end.QuadPart >= start.QuadPart)
+            totals.cpuMaxMs = std::max(totals.cpuMaxMs, (end.QuadPart - start.QuadPart) * 1000.0 / frequency);
+        if (frame.callbacks > frame.screen) totals.fallback = frame.fallback;
+        const auto now = GetTickCount64();
+        if (!totals.loggedAt || now - totals.loggedAt >= 1000) totals.Flush();
+    }
+};
+
 struct CoreOwnedRenderBudget
 {
     ULONGLONG epoch = 0;
@@ -5659,6 +5742,8 @@ static void PrefilterCoreBackdrop(CoreBackdropFilteredSource& filtered,
     filtered.stage = L"Plan";
     CoreBackdropSizeU sizes[kCoreBackdropFilterLevels] = {};
     const unsigned count = PlanCoreBackdropFilter(source.logicalSize, target, sizes, filtered.plannedPixels);
+    if (auto* trace = g_meshMaterialFrameTrace)
+        trace->scratchPixels = std::max(trace->scratchPixels, filtered.plannedPixels);
     if (!count) return;
     filtered.stage = L"Input";
     filtered.initialized = true;
@@ -5887,6 +5972,11 @@ static bool RenderCoreMeshBackdrop(CoreMaterialObservation& observation,
     const CoreMaterialSizeF size{std::min(request.size.width, 64.0f), std::min(request.size.height, 64.0f)};
     PrepareCoreBackdropLiveSource(live, observation, request, image, before, size, hit);
     if (!IsCurrentCoreBackdropRequest(request, observation)) return false;
+    if (auto* trace = g_meshMaterialFrameTrace)
+    {
+        trace->sourcePixels = std::max(trace->sourcePixels, size_t{live.logicalSize.width} * live.logicalSize.height);
+        if (!live.ready) trace->fallback = live.captureStage;
+    }
     if (!live.ready)
     {
         const auto now = GetTickCount64();
@@ -5925,6 +6015,11 @@ static bool TryCoreMeshBackdropInput(CoreMaterialObservation& observation,
     if (result == output && IsCurrentCoreBackdropRequest(*request, observation))
     {
         g_coreOwnedInputAssignFunction(result, rendered ? scope.input : live.input);
+        if (auto* trace = g_meshMaterialFrameTrace)
+        {
+            if (rendered) ++trace->screen;
+            else { ++trace->native; trace->fallback = L"FilterFallback"; }
+        }
     }
     // The original constructed the output even if this epoch retired meanwhile.
     // Returning false here would construct it again and leak its native refs.
@@ -5942,6 +6037,8 @@ static void* __cdecl CoreBackdropEffectInputHook(void* image, void* output)
         observation->bridgeEpoch != g_coreMaterialTargetEpoch.load(std::memory_order_acquire))
         return g_coreBackdropEffectInputOriginal(image, output);
 
+    auto* trace = g_meshMaterialFrameTrace;
+    if (trace) { ++trace->callbacks; trace->fallback = L"NativeInput"; }
     const auto hit = observation->bridgeContext
         ? ReadCoreBackdropSnapshot(observation->bridgeContext) : CoreBackdropSnapshot{};
     void* foregroundResult = nullptr;
@@ -6047,6 +6144,7 @@ static long __cdecl CoreImageRealizeHook(void* image, const void* targetInfo, vo
     }
     if (!observe && !g_coreMaterialRealizeDepth)
         return g_coreImageRealizeOriginal(image, targetInfo, bitmap);
+    MeshMaterialCaptureTrace trace(observe ? g_coreMaterialTargetHwnd.load(std::memory_order_acquire) : nullptr, epoch, false);
     // Nested realizations must expose their own identity to prevent recursion.
     void* previousImage = g_coreMaterialCurrentImage;
     g_coreMaterialCurrentImage = image;
@@ -6056,6 +6154,7 @@ static long __cdecl CoreImageRealizeHook(void* image, const void* targetInfo, vo
     auto* previousBudget = g_coreOwnedRenderBudget;
     g_coreOwnedRenderBudget = observe ? &budget : nullptr;
     const long result = g_coreImageRealizeOriginal(image, targetInfo, bitmap);
+    trace.bitmapReady = result >= 0 && ReadPointerMember(bitmap, 0);
     g_coreOwnedRenderBudget = previousBudget;
     --g_coreMaterialRealizeDepth;
     g_coreMaterialCurrentImage = previousImage;
@@ -6705,6 +6804,7 @@ static long __cdecl Mesh25ImageRealizeHook(void* image, const void* target, void
     const bool selected = key && image == g_coreMaterialSourceImage.load(std::memory_order_acquire);
     const bool observe = selected && ReadPointerMember(image, 0x88) ==
         g_coreMaterialSourceRoot.load(std::memory_order_acquire);
+    MeshMaterialCaptureTrace trace(observe ? g_coreMaterialTargetHwnd.load(std::memory_order_acquire) : nullptr, epoch, true);
     Mesh25MaterialScope scope;
     scope.image = image;
     scope.target = target;
@@ -6716,6 +6816,9 @@ static long __cdecl Mesh25ImageRealizeHook(void* image, const void* target, void
         ? RealizeMesh25BackdropFrame(image, target, bitmap, scope)
         : g_mesh25ImageRealizeOriginal(image, target, bitmap);
     g_mesh25MaterialScope = previousScope;
+    trace.bitmapReady = result >= 0 && ReadPointerMember(bitmap, 0);
+    trace.frame.sourcePixels = scope.backdropSourcePixels;
+    trace.frame.scratchPixels = scope.backdropPixels;
     if (scope.validations) LogMesh25Material(scope);
     if (!key || g_unloading.load(std::memory_order_acquire) ||
         (!selected && g_coreMaterialReadyKey.load(std::memory_order_acquire) == key)) return result;
@@ -7761,6 +7864,7 @@ static bool PrepareMesh25ExpandedBackdrop(Mesh25MaterialScope& scope, void* desk
     const BYTE mode = *(static_cast<const BYTE*>(desktop) + 0x89A);
     if (mode > 1 || ReadPointerMember(data, 0xF8) != owner || FindExactMesh25Backdrop(data, path) != desktop) return false;
     const double pixels = (plan.bounds.right-plan.bounds.left) * double(plan.bounds.bottom-plan.bounds.top);
+    scope.stage = L"ScreenSpaceCaptureBudget";
     if (scope.backdropSourcePixels + pixels > 33554432 || !IsMesh25MaterialCurrent(scope)) return false;
     scope.backdropSourcePixels += static_cast<size_t>(pixels);
     owned.original = static_cast<IUnknown*>(desktop);
@@ -7885,6 +7989,7 @@ static bool TryRenderMesh25Backdrop(Mesh25MaterialScope& scope, void* captured, 
     CoreBackdropSizeU levels[kCoreBackdropFilterLevels]{};
     size_t pixels = 0;
     const unsigned count = PlanMesh25BackdropFilter(logical, size, levels, pixels);
+    scope.stage = L"ScreenSpaceFilterBudget";
     if ((!count && (logical.width > 2 * size.width || logical.height > 2 * size.height)) ||
         scope.backdropPixels + pixels > kCoreBackdropFilterPixels) return false;
     const CoreBackdropRenderOptions options{2, 1, {}};
@@ -7969,6 +8074,8 @@ static void* __cdecl Mesh25EffectInputHook(void* image, void* output)
     if (result != output || !output || !scope || !scope->context || g_mesh25MaterialInCall ||
         !IsMesh25MaterialCurrent(*scope) || ReadPointerMember(image, 0) != g_mesh25BackdropResourceVtable)
         return result;
+    auto* trace = g_meshMaterialFrameTrace;
+    if (trace) { ++trace->callbacks; trace->fallback = L"DesktopSource"; }
     g_mesh25BackdropSeen.store(true, std::memory_order_release);
     scope->stage = L"DesktopSource";
     void* source = FindMesh25DesktopBackdrop(scope->context, image);
@@ -8008,11 +8115,20 @@ static void* __cdecl Mesh25EffectInputHook(void* image, void* output)
             PrepareMesh25ExpandedBackdrop(*scope, source, coverage, expanded);
         scope->backdropCaptureStage = prepared ? L"Ready" : scope->stage;
         if (prepared &&
-            TryRenderMesh25Backdrop(*scope, image, expanded.image, expanded.input, output, &coverage)) return result;
+            TryRenderMesh25Backdrop(*scope, image, expanded.image, expanded.input, output, &coverage))
+        {
+            if (trace) ++trace->screen;
+            return result;
+        }
         // If a native expansion cannot be completed, preserve the working input.
-        if (TryRenderMesh25Backdrop(*scope, image, source, native.input, output)) return result;
+        if (TryRenderMesh25Backdrop(*scope, image, source, native.input, output))
+        {
+            if (trace) ++trace->screen;
+            return result;
+        }
     }
     scope->screenStage = scope->stage;
+    if (trace) trace->fallback = scope->stage;
     scope->stage = L"NativeMapping";
     if (generated != native.input || !IsReadableMemory(output, sizeof(native.input)) ||
         std::memcmp(native.input + 0x68, static_cast<const BYTE*>(output) + 0x68, 3) ||
@@ -8021,6 +8137,7 @@ static void* __cdecl Mesh25EffectInputHook(void* image, void* output)
     g_mesh25InputAssign(output, native.input);
     scope->stage = L"Bound";
     scope->bound = true;
+    if (trace) ++trace->native;
     return result;
 }
 
@@ -8481,9 +8598,13 @@ static bool __cdecl ShellAnimationsEnabledHook(const void* state)
          PostThreadMessageW(g_eventThreadMessageTarget.load(std::memory_order_acquire),
                             WM_WOBBLY_NATIVE_WINDOW_TRANSITION, reinterpret_cast<WPARAM>(hwnd),
                             NATIVE_TRANSITION_SHELL_CONFIRMED));
-    Wh_Log(L"MESH SHELL TRANSITION: HWND=%p source=%s build=%s", hwnd,
+    const auto captureKey = g_coreMaterialTargetKey.load(std::memory_order_acquire);
+    const bool bitmapReady = captureKey && hwnd == g_coreMaterialTargetHwnd.load(std::memory_order_acquire) &&
+        captureKey == g_coreMaterialReadyKey.load(std::memory_order_acquire);
+    Wh_Log(L"MESH SHELL TRANSITION: HWND=%p source=%s build=%s bitmapReady=%d sourcePending=%d sceneReady=%d", hwnd,
            takeOver ? (liveReady ? L"live-mesh" : L"live-window-bridge") : L"native-scene-not-ready",
-           g_mesh25Ready ? L"25H2" : L"23H2");
+           g_mesh25Ready ? L"25H2" : L"23H2", bitmapReady,
+           g_nativeMeshSourcePending.load(std::memory_order_acquire), sceneReady);
     // Let PostTransition take its own immediate completion and cleanup path.
     return !takeOver;
 }
@@ -12235,6 +12356,29 @@ static bool StartMeshWindowStateTransition(HWND hwnd, const RECT& current, const
 }
 
 
+
+// Called only on interactive start, outside scene/render callbacks and locks.
+static void LogMeshWindowMaterial(HWND hwnd)
+{
+    struct AccentPolicy { int state, flags; DWORD color; int animation; } accent{};
+    struct AttributeData { int attribute; void* data; size_t size; } data{19, &accent, sizeof(accent)};
+    using QueryAttribute = BOOL(WINAPI*)(HWND, AttributeData*);
+    const auto query = reinterpret_cast<QueryAttribute>(
+        GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetWindowCompositionAttribute"));
+    const bool accentRead = query && query(hwnd, &data);
+    int backdrop = -1;
+    BOOL host = FALSE;
+    const long backdropResult = g_dwmGetWindowAttribute
+        ? g_dwmGetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &backdrop, sizeof(backdrop)) : E_NOTIMPL;
+    const long hostResult = g_dwmGetWindowAttribute
+        ? g_dwmGetWindowAttribute(hwnd, DWMWA_USE_HOSTBACKDROPBRUSH, &host, sizeof(host)) : E_NOTIMPL;
+    Wh_Log(L"MESH WINDOW MATERIAL: HWND=%p accentRead=%d accent=%d accentFlags=0x%X "
+           L"systemBackdrop=%d backdropResult=0x%08X hostBackdrop=%d hostResult=0x%08X readOnly=1",
+           hwnd, accentRead, accentRead ? accent.state : -1, accentRead ? accent.flags : 0,
+           backdropResult >= 0 ? backdrop : -1, static_cast<unsigned>(backdropResult),
+           hostResult >= 0 ? static_cast<int>(host) : -1, static_cast<unsigned>(hostResult));
+}
+
 static void HandleMoveSizeStart(HWND hwnd)
 {
     if (!hwnd || !IsWindow(hwnd) || !IsWindowVisible(hwnd) ||
@@ -12284,6 +12428,7 @@ static void HandleMoveSizeStart(HWND hwnd)
         localMousePosition.x *= g_resizeCoordinateScale;
         localMousePosition.y *= g_resizeCoordinateScale;
     }
+    if (physicalCoordinates) LogMeshWindowMaterial(hwnd);
     double meshWidth = static_cast<double>(width) * g_resizeCoordinateScale;
     double meshHeight = static_cast<double>(height) * g_resizeCoordinateScale;
     int slotIndex = AcquireAnimationSlot(hwnd, activeSettings, meshWidth, meshHeight,
