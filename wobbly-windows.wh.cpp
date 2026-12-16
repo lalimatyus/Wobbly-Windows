@@ -19,7 +19,7 @@ The classic Compiz/KDE Plasma style Wobbly Windows effect for Windows 11!
 
 ![Showcase](https://raw.githubusercontent.com/lalimatyus/Wobbly-Windows/refs/heads/main/showcase.gif)
 
-## âš ď¸Ź IMPORTANT âš ď¸Ź
+## ⚠️ IMPORTANT ⚠️
 
 Since this mod runs in `dwm.exe`, add `dwm.exe` to Windhawk's
 **Settings > Advanced settings > More advanced settings > Process inclusion list**:
