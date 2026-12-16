@@ -2,7 +2,7 @@
 // @id              wobbly-windows
 // @name            Wobbly Windows
 // @description     The classic Compiz/KDE Plasma style Wobbly Windows effect for Windows 11!
-// @version         0.395
+// @version         0.396
 // @author          lalimatyus
 // @github          https://github.com/lalimatyus
 // @include         dwm.exe
@@ -19,7 +19,7 @@ The classic Compiz/KDE Plasma style Wobbly Windows effect for Windows 11!
 
 ![Showcase](https://raw.githubusercontent.com/lalimatyus/Wobbly-Windows/refs/heads/main/showcase.gif)
 
-## ⚠️ IMPORTANT ⚠️
+## âš ď¸Ź IMPORTANT âš ď¸Ź
 
 Since this mod runs in `dwm.exe`, add `dwm.exe` to Windhawk's
 **Settings > Advanced settings > More advanced settings > Process inclusion list**:
@@ -40,11 +40,12 @@ initialize instead of using unverified addresses.
 
 **Mesh Renderer** bends a live window image with Bezier interpolation.
 Snap, maximize and restore use the spring grid to reach the new window bounds.
-On the validated 23H2 DWM build, filtered Acrylic sampling follows the mesh, and
-the mod restores the original window's opacity when the mesh detaches.
-Windows 11 25H2 build 26200.9457 has an experimental mesh path. Original-window
-hiding waits for the independent source's first native bitmap. Acrylic and
-Mica appearance still need visual verification. Other DWM builds use Affine.
+Mesh support depends on the exact pair of uDWM and dwmcore files. A Windows
+version label alone does not determine compatibility. Unknown pairs use Affine
+when available. On newer revisions with changed backdrop interfaces (10068 and
+10248), Acrylic uses only the available desktop crop. Extreme deformations
+may reveal its edges.
+Some third-party transparency effects can move with the window image.
 Keep **Affine** selected for normal use.
 
 ## Known Issues
@@ -550,6 +551,7 @@ MeshGeometryUpdateFloat_t g_nativeMeshUpdateMeshFloat = nullptr;
 VisualSetOffset_t g_mesh25SetOffset = nullptr;
 NativeVisualSetOpacity_t g_mesh25SetOpacity = nullptr;
 bool g_mesh25Ready = false;
+bool g_mesh25ModernSourceReady = false;
 bool g_mesh25TransitionBoundsReady = false;
 using Mesh25RedirectSource_t = long(__cdecl*)(void*, void*);
 Mesh25RedirectSource_t g_mesh25RedirectSource = nullptr;
@@ -557,6 +559,7 @@ bool g_mesh25SeparatedCaptureReady = false;
 static bool InitializeMesh25SourceObserver();
 static bool InitializeMesh25AcrylicBridge();
 bool g_mesh25AcrylicReady = false;
+bool g_meshDesktopCropOnly = false;
 NativeVisualSetOpacity_t g_nativeVisualSetOpacity = nullptr;
 void* g_nativeCapturedRepresentationVtable = nullptr;
 // Native listener interface with three verified no-op callbacks.
@@ -3587,260 +3590,229 @@ static bool InitializeDwmHooks()
 
 static long RemoveMesh25VisualFromParent(void* visual);
 
+
+// Each column represents one matched x64 uDWM/dwmcore pair. Public symbols
+// must still resolve to the recorded addresses and pass the layout guards.
+struct MeshNativeProfile
+{
+    DWORD udwmStamp, udwmSize, coreStamp, coreSize;
+    unsigned revision;
+    bool earlyLayout;
+    BYTE caller[17], completion[5];
+};
+
+static constexpr MeshNativeProfile kMeshNativeProfiles[] = {
+    {0xE154544C, 0x13F000, 0xF95D67F9, 0x42F000, 8972, true,
+        {0x49, 0x8D, 0x4D, 0x18, 0xE8, 0xA2, 0x7, 0, 0, 0x84, 0xC0, 0x74, 0x20}, {0xE8, 0x34, 0x5B, 0xFD, 0xFF}},
+    {0x2EA6D2FA, 0x13F000, 0xDA621E8A, 0x42E000, 9032, true,
+        {0x49, 0x8D, 0x4D, 0x18, 0xE8, 0xA2, 0x7, 0, 0, 0x84, 0xC0, 0x74, 0x20}, {0xE8, 0x34, 0x5B, 0xFD, 0xFF}},
+    {0xF059F96C, 0x140000, 0xFF2FD15, 0x42F000, 9168, true,
+        {0x49, 0x8D, 0x4D, 0x18, 0xE8, 0xA2, 0x7, 0, 0, 0x84, 0xC0, 0x74, 0x20}, {0xE8, 0x84, 0x6B, 0xFD, 0xFF}},
+    {0x240E386A, 0x142000, 0x9A1AF3BA, 0x443000, 9457, true,
+        {0x49, 0x8D, 0x4D, 0x18, 0xE8, 0x26, 0xF9, 0xFF, 0xFF, 0x84, 0xC0, 0x74, 0x20}, {0xE8, 0xE4, 0x2, 0, 0}},
+    {0x3E70A2C3, 0x14A000, 0x465DF26, 0x446000, 9549, true,
+        {0x49, 0x8D, 0x4D, 0x18, 0xE8, 0x62, 0x3, 0, 0, 0x84, 0xC0, 0x74, 0x20}, {0xE8, 0x48, 0xD6, 0xFF, 0xFF}},
+    {0x7A88CEDE, 0x14A000, 0x9233E01A, 0x44B000, 9711, true,
+        {0x49, 0x8D, 0x4D, 0x18, 0xE8, 0x62, 0x3, 0, 0, 0x84, 0xC0, 0x74, 0x20}, {0xE8, 0x48, 0xD6, 0xFF, 0xFF}},
+    {0x4097D15E, 0x14F000, 0xB342355F, 0x483000, 9818, false,
+        {0x49, 0x8D, 0x4D, 0x18, 0xE8, 0x4F, 0x9A, 0x5, 0, 0x84, 0xC0, 0xF, 0x84, 0xC4, 0xFE, 0xFF, 0xFF}, {0xE8, 0xF4, 0xDE, 0xFF, 0xFF}},
+    {0x8A81DB9E, 0x150000, 0x4270570C, 0x484000, 9974, false,
+        {0x49, 0x8D, 0x4D, 0x18, 0xE8, 0x3F, 0x9B, 0x5, 0, 0x84, 0xC0, 0xF, 0x84, 0xC4, 0xFE, 0xFF, 0xFF}, {0xE8, 0xF4, 0xDE, 0xFF, 0xFF}},
+    {0x334110B3, 0x14F000, 0x7A0B2F0E, 0x486000, 10068, false,
+        {0x49, 0x8D, 0x4D, 0x18, 0xE8, 0x5F, 0x41, 0x5, 0, 0x84, 0xC0, 0xF, 0x84, 0xC4, 0xFE, 0xFF, 0xFF}, {0xE8, 0xE0, 0x6, 0, 0}},
+    {0xD38D6597, 0x150000, 0xC19AF276, 0x486000, 10248, false,
+        {0x49, 0x8D, 0x4D, 0x18, 0xE8, 0x3F, 0x46, 0x5, 0, 0x84, 0xC0, 0xF, 0x84, 0xC4, 0xFE, 0xFF, 0xFF}, {0xE8, 0xE0, 0x6, 0, 0}},
+};
+static const MeshNativeProfile* FindMeshNativeProfile()
+{
+    const auto* core = ReadDwmImageHeaders(GetModuleHandleW(L"dwmcore.dll"));
+    if (!core) return nullptr;
+    for (const auto& profile : kMeshNativeProfiles)
+        if (profile.udwmStamp == g_dwmModuleLayout.timeDateStamp &&
+            profile.udwmSize == g_dwmModuleLayout.sizeOfImage &&
+            profile.coreStamp == core->FileHeader.TimeDateStamp &&
+            profile.coreSize == core->OptionalHeader.SizeOfImage) return &profile;
+    return nullptr;
+}
+
+static const MeshNativeProfile* g_meshNativeProfile = nullptr;
+
 static uintptr_t Mesh25UdwmRva(uintptr_t rva)
 {
-    const auto stamp = g_dwmModuleLayout.timeDateStamp;
-    const auto size = g_dwmModuleLayout.sizeOfImage;
-    if (stamp == 0x240E386A && size == 0x142000) return rva;
-    if (stamp == 0x2EA6D2FA && size == 0x13F000)
-    {
-        switch (rva)
-        {
-            case 0xA948: return 0x55E38;
-            case 0xA9AC: return 0x55E9C;
-            case 0xA9B8: return 0x55EA8;
-            case 0xAA7C: return 0x55F6C;
-            case 0x147A8: return 0x37204;
-            case 0x14E79: return 0x36A59;
-            case 0x14E82: return 0x36A62;
-            case 0x1506B: return 0x36C4B;
-            case 0x15DFC: return 0xB784;
-            case 0x15EC7: return 0xB84F;
-            case 0x16AA3: return 0x3759B;
-            case 0x1BB70: return 0x238F0;
-            case 0x1CFB0: return 0x24D30;
-            case 0x1CFB4: return 0x24D34;
-            case 0x252AC: return 0xFC1C;
-            case 0x25448: return 0xFDB8;
-            case 0x26AC0: return 0x11440;
-            case 0x27380: return 0x11D00;
-            case 0x273D2: return 0x11D52;
-            case 0x294EC: return 0x13E6C;
-            case 0x3DFDC: return 0x29A40;
-            case 0x3F810: return 0x2B04C;
-            case 0x40394: return 0x2BD24;
-            case 0x403A7: return 0x2BD37;
-            case 0x40410: return 0x2BDA0;
-            case 0x41783: return 0x2D153;
-            case 0x417FC: return 0x2D1CC;
-            case 0x683A8: return 0x6A2E8;
-            case 0x69330: return 0x6BB90;
-            case 0x73488: return 0x7382C;
-            case 0xA935C: return 0xA8A9C;
-            case 0xA937B: return 0xA8ABB;
-            case 0xA9444: return 0xA8B84;
-            case 0xF86A8: return 0xF5188;
-            case 0xF8790: return 0xF52A0;
-            case 0xF9E70: return 0xF5B78;
-            case 0xFA3F8: return 0xF7318;
-            case 0xFAA00: return 0xF7AA0;
-            case 0xFBF10: return 0xF8F28;
-            case 0x123C10: return 0x120AF0;
-            default: return 0;
-        }
-    }
-    if (stamp != 0x8A81DB9E || size != 0x150000) return 0;
-    switch (rva)
-    {
-        case 0xA935C: return 0xB432C;
-        case 0xFBF10: return 0x108150;
-        case 0x123C10: return 0x131DA0;
-        case 0xA937B: return 0xB434B;
-        case 0x73488: return 0x7DBA8;
-        case 0xA948: return 0x5E1AC;
-        case 0xA9AC: return 0x5E210;
-        case 0xAA7C: return 0x5E2E0;
-        case 0x683A8: return 0x75F90;
-        case 0x3DFDC: return 0x33D9C;
-        case 0xF86A8: return 0x104008;
-        case 0x27380: return 0xEF30;
-        case 0x1BB70: return 0x367E8;
-        case 0x69330: return 0x36740;
-        case 0x3F810: return 0x29DAC;
-        case 0x25448: return 0x380B4;
-        case 0x40410: return 0x7230;
-        case 0x26AC0: return 0xF180;
-        case 0x252AC: return 0x437E4;
-        case 0xA9B8: return 0x5E21C;
-        case 0x294EC: return 0xB13C;
-        case 0x1CFB0: return 0xED80;
-        case 0x40394: return 0x310E4;
-        case 0xFA3F8: return 0x106350;
-        case 0xF8790: return 0x1041B0;
-        case 0x273D2: return 0xFA46;
-        case 0xA9444: return 0xB4414;
-        case 0x41783: return 0x22C83;
-        case 0x417FC: return 0x22CFC;
-        case 0x1CFB4: return 0xED84;
-        case 0x403A7: return 0x310F7;
-        case 0x147A8: return 0xA118C;
-        case 0x14E79: return 0x47644;
-        case 0x1506B: return 0x4767F;
-        case 0x15EC7: return 0x46BEF;
-        case 0x16AA3: return 0x20E7B;
-        case 0x15DFC: return 0x46B24;
-        case 0x14E82: return 0x4764D;
-        case 0xF9E70: return 0x105DC8;
-        case 0xFAA00: return 0x106968;
-        default: return 0;
-    }
+    // Columns: 8972, 9032, 9168, 9457, 9549, 9711, 9818, 9974, 10068, 10248. Zero means unavailable.
+    static constexpr DWORD rows[][1 + ARRAYSIZE(kMeshNativeProfiles)] = {
+        {0xA948, 0x55E28, 0x55E38, 0x55DD8, 0xA948, 0x4F368, 0x4F368, 0x5E1AC, 0x5E1AC, 0x5FD4C, 0x5FB6C},
+        {0xA9AC, 0x55E8C, 0x55E9C, 0x55E3C, 0xA9AC, 0x4F3CC, 0x4F3CC, 0x5E210, 0x5E210, 0x5FDB0, 0x5FBD0},
+        {0xA9B8, 0x55E98, 0x55EA8, 0x55E48, 0xA9B8, 0x4F3D8, 0x4F3D8, 0x5E21C, 0x5E21C, 0x5FDBC, 0x5FBDC},
+        {0xAA7C, 0x55F5C, 0x55F6C, 0x55F0C, 0xAA7C, 0x4F49C, 0x4F49C, 0x5E2E0, 0x5E2E0, 0x5FE80, 0x5FCA0},
+        {0x147A8, 0x371F4, 0x37204, 0x371A4, 0x147A8, 0x5DBC, 0x5DBC, 0xA109C, 0xA118C, 0xA0E2C, 0xA0E8C},
+        {0x14E79, 0x36A49, 0x36A59, 0x369F9, 0x14E79, 0x5A51, 0x5A51, 0x47644, 0x47644, 0x4CCC4, 0x4C844},
+        {0x14E82, 0x36A52, 0x36A62, 0x36A02, 0x14E82, 0x5A5A, 0x5A5A, 0x4764D, 0x4764D, 0x4CCCD, 0x4C84D},
+        {0x1506B, 0x36C3B, 0x36C4B, 0x36BEB, 0x1506B, 0x5C43, 0x5C43, 0x4767F, 0x4767F, 0x4CCFF, 0x4C87F},
+        {0x15DFC, 0xB774, 0xB784, 0xC774, 0x15DFC, 0x4C18, 0x4C18, 0x46B24, 0x46B24, 0x4E984, 0x4E504},
+        {0x15EC7, 0xB83F, 0xB84F, 0xC83F, 0x15EC7, 0x4CE3, 0x4CE3, 0x46BEF, 0x46BEF, 0x4EA4F, 0x4E5CF},
+        {0x16AA3, 0x3758B, 0x3759B, 0x3753B, 0x16AA3, 0x44B27, 0x44B27, 0x20E7B, 0x20E7B, 0x7A0CB, 0x79EEB},
+        {0x1BB70, 0x238E0, 0x238F0, 0x248E0, 0x1BB70, 0x2EAD0, 0x2EAD0, 0x367E8, 0x367E8, 0x434A8, 0x43028},
+        {0x1CFB0, 0x24D20, 0x24D30, 0x25D20, 0x1CFB0, 0x2FF10, 0x2FF10, 0xED80, 0xED80, 0xED00, 0xED00},
+        {0x1CFB4, 0x24D24, 0x24D34, 0x25D24, 0x1CFB4, 0x2FF14, 0x2FF14, 0xED84, 0xED84, 0xED04, 0xED04},
+        {0x252AC, 0xFC0C, 0xFC1C, 0x10C0C, 0x252AC, 0x149E4, 0x149E4, 0x437E4, 0x437E4, 0x500C4, 0x4FC44},
+        {0x25448, 0xFDA8, 0xFDB8, 0x10DA8, 0x25448, 0x14B80, 0x14B80, 0x380B4, 0x380B4, 0x44D74, 0x448F4},
+        {0x26AC0, 0x11430, 0x11440, 0x12430, 0x26AC0, 0x16200, 0x16200, 0xF180, 0xF180, 0xF100, 0xF100},
+        {0x27380, 0x11CF0, 0x11D00, 0x12CF0, 0x27380, 0x16AC0, 0x16AC0, 0xEF30, 0xEF30, 0xEEB0, 0xEEB0},
+        {0x273D2, 0x11D42, 0x11D52, 0x12D42, 0x273D2, 0x16B12, 0x16B12, 0xFA46, 0xFA46, 0xF9C6, 0xF9C6},
+        {0x294EC, 0x13E5C, 0x13E6C, 0x14E5C, 0x294EC, 0x18BCC, 0x18BCC, 0xB13C, 0xB13C, 0xB0BC, 0xB0BC},
+        {0x3DFDC, 0x29A30, 0x29A40, 0x2AA30, 0x3DFDC, 0x368B4, 0x368B4, 0x33D9C, 0x33D9C, 0x40A5C, 0x405DC},
+        {0x3F810, 0x2B03C, 0x2B04C, 0x2C03C, 0x3F810, 0x37EBC, 0x37EBC, 0x29DAC, 0x29DAC, 0x36A7C, 0x365FC},
+        {0x40394, 0x2BD14, 0x2BD24, 0x2CD14, 0x40394, 0x38B94, 0x38B94, 0x310E4, 0x310E4, 0x3DDA4, 0x3D924},
+        {0x403A7, 0x2BD27, 0x2BD37, 0x2CD27, 0x403A7, 0x38BA7, 0x38BA7, 0x310F7, 0x310F7, 0x3DDB7, 0x3D937},
+        {0x40410, 0x2BD90, 0x2BDA0, 0x2CD90, 0x40410, 0x38C10, 0x38C10, 0x7230, 0x7230, 0x71B0, 0x71B0},
+        {0x41783, 0x2D143, 0x2D153, 0x2E143, 0x41783, 0x42DC3, 0x42DC3, 0x22C83, 0x22C83, 0x2F953, 0x2F4D3},
+        {0x417FC, 0x2D1BC, 0x2D1CC, 0x2E1BC, 0x417FC, 0x42E3C, 0x42E3C, 0x22CFC, 0x22CFC, 0x2F9CC, 0x2F54C},
+        {0x683A8, 0x6A2D8, 0x6A2E8, 0x6A288, 0x683A8, 0x69728, 0x69728, 0x75F90, 0x75F90, 0x75DD0, 0x75BF0},
+        {0x69330, 0x6BB80, 0x6BB90, 0x6BB30, 0x69330, 0x6A090, 0x6A090, 0x36740, 0x36740, 0x43400, 0x42F80},
+        {0x73488, 0x7381C, 0x7382C, 0x737CC, 0x73488, 0x7328C, 0x7328C, 0x7DAB8, 0x7DBA8, 0x7DEA0, 0x7DCC0},
+        {0xA935C, 0xA8AEC, 0xA8A9C, 0xA8AEC, 0xA935C, 0xAB5DC, 0xAB5DC, 0xB423C, 0xB432C, 0xB425C, 0xB487C},
+        {0xA937B, 0xA8B0B, 0xA8ABB, 0xA8B0B, 0xA937B, 0xAB5FB, 0xAB5FB, 0xB425B, 0xB434B, 0xB427B, 0xB489B},
+        {0xA9444, 0xA8BD4, 0xA8B84, 0xA8BD4, 0xA9444, 0xAB6C4, 0xAB6C4, 0xB4324, 0xB4414, 0xB4344, 0xB4964},
+        {0xF86A8, 0xF5188, 0xF5188, 0xF6188, 0xF86A8, 0xFF7E8, 0xFF7E8, 0x103008, 0x104008, 0x103008, 0x104008},
+        {0xF8790, 0xF52A0, 0xF52A0, 0xF62A0, 0xF8790, 0xFF8D0, 0xFF8D0, 0x1031B0, 0x1041B0, 0x1031B0, 0x1041B0},
+        {0xF9E70, 0xF5B78, 0xF5B78, 0xF6B78, 0xF9E70, 0x100E58, 0x100E58, 0x104DC8, 0x105DC8, 0x104D30, 0x105D30},
+        {0xFA3F8, 0xF7318, 0xF7318, 0xF8318, 0xFA3F8, 0x1013E8, 0x1013E8, 0x105350, 0x106350, 0x1052B8, 0x1062B8},
+        {0xFAA00, 0xF7AA0, 0xF7AA0, 0xF8AA0, 0xFAA00, 0x101A20, 0x101A20, 0x105968, 0x106968, 0x105968, 0x106968},
+        {0xFBF10, 0xF8F28, 0xF8F28, 0xF9F40, 0xFBF10, 0x102F10, 0x102F10, 0x107150, 0x108150, 0x107150, 0x108168},
+        {0x123C10, 0x120AF0, 0x120AF0, 0x121AF0, 0x123C10, 0x12BD10, 0x12BD10, 0x130DA0, 0x131DA0, 0x130D40, 0x131D60},
+    };
+    if (!g_meshNativeProfile) return 0;
+    for (const auto& row : rows)
+        if (row[0] == rva) return row[1 + (g_meshNativeProfile - kMeshNativeProfiles)];
+    return 0;
 }
 
 static uintptr_t Mesh25CoreRva(uintptr_t rva)
 {
-    const auto* headers = ReadDwmImageHeaders(GetModuleHandleW(L"dwmcore.dll"));
-    if (!headers) return 0;
-    const auto stamp = headers->FileHeader.TimeDateStamp;
-    const auto size = headers->OptionalHeader.SizeOfImage;
-    if (stamp == 0x9A1AF3BA && size == 0x443000) return rva;
-    if (stamp == 0xDA621E8A && size == 0x42E000)
-    {
-        switch (rva)
-        {
-            case 0x79A9: return 0x1D3E79;
-            case 0x98F8: return 0x16688;
-            case 0xAE38: return 0x17BC8;
-            case 0x1CC60: return 0x28070;
-            case 0x66680: return 0xA9520;
-            case 0x95918: return 0x13018;
-            case 0xA4224: return 0x42CF4;
-            case 0xD1C48: return 0x71088;
-            case 0x113FC0: return 0xDC5E0;
-            case 0x11F8F0: return 0xAFF10;
-            case 0x136E10: return 0xC60A0;
-            case 0x13ACE0: return 0xED7F0;
-            case 0x19AED0: return 0x1A02C0;
-            case 0x1C7270: return 0x1CC3C0;
-            case 0x1C72C0: return 0x1CC410;
-            case 0x1DDA12: return 0x1E2432;
-            case 0x1FA5E0: return 0x1FCCB0;
-            case 0x1FA6C3: return 0x1FCD93;
-            case 0x21517F: return 0x216BAF;
-            case 0x2F5000: return 0x2FB308;
-            case 0x2F5050: return 0x2FB358;
-            case 0x2F5420: return 0x2FB208;
-            case 0x2F7F08: return 0x2F7740;
-            case 0x2F8890: return 0x2F5E30;
-            case 0x2FF978: return 0x2FFD88;
-            case 0x300D60: return 0x2FCEE0;
-            case 0xA441F: return 0x42EEF;
-            case 0x99A0: return 0x16730;
-            case 0x99D9: return 0x16769;
-            default: return 0;
-        }
-    }
-    if (stamp != 0x4270570C || size != 0x484000) return 0;
-    switch (rva)
-    {
-        case 0x19AED0: return 0x1CAAD0;
-        case 0x66680: return 0xA3EB0;
-        case 0x11F8F0: return 0x190340;
-        case 0x2F8890: return 0x32CE48;
-        case 0x1C7270: return 0x1ED170;
-        case 0x2FF978: return 0x3321A0;
-        case 0x13ACE0: return 0x13E1A0;
-        case 0x2F5000: return 0x329468;
-        case 0x2F5050: return 0x3294B8;
-        case 0x1FA6C3: return 0xCE623;
-        case 0x79A9: return 0x10B652;
-        case 0x1C72C0: return 0x1ED1C0;
-        case 0x21517F: return 0x236FF8;
-        case 0x1DDA12: return 0x1C1992;
-        case 0x1FA5E0: return 0xCE558;
-        case 0x95918: return 0x90F00;
-        case 0x98F8: return 0x1047F0;
-        case 0xA4224: return 0x22324;
-        case 0xAE38: return 0x91DC0;
-        case 0x113FC0: return 0x112050;
-        case 0xD1C48: return 0x1A75C8;
-        case 0x136E10: return 0x20A20;
-        case 0x1CC60: return 0x4B354;
-        case 0x2F5420: return 0x32C1D0;
-        case 0x300D60: return 0x336258;
-        case 0x2F7F08: return 0x327B50;
-        default: return 0;
-    }
+    // Columns: 8972, 9032, 9168, 9457, 9549, 9711, 9818, 9974, 10068, 10248. Zero means unavailable.
+    static constexpr DWORD rows[][1 + ARRAYSIZE(kMeshNativeProfiles)] = {
+        {0x79A9, 0x1D3E79, 0x1D3E79, 0x1D3ED9, 0x79A9, 0x7FF5, 0x1EE35D, 0xBCF02, 0x10B652, 0x3B15E, 0x3B15E},
+        {0x98F8, 0x16688, 0x16688, 0x16688, 0x98F8, 0xA058, 0xC8B68, 0xB60A0, 0x1047F0, 0x169620, 0x169640},
+        {0x99A0, 0x16730, 0x16730, 0x16730, 0x99A0, 0xA100, 0xC8C10, 0, 0, 0, 0},
+        {0x99D9, 0x16769, 0x16769, 0x16769, 0x99D9, 0xA139, 0xC8C49, 0, 0, 0, 0},
+        {0xAE38, 0x17BC8, 0x17BC8, 0x17BC8, 0xAE38, 0xB4F8, 0xCA008, 0xF0A60, 0x91DC0, 0, 0},
+        {0x16729, 0x16729, 0x16729, 0x16729, 0x9999, 0xA0F9, 0xC8C09, 0, 0, 0, 0},
+        {0x16759, 0x16759, 0x16759, 0x16759, 0x99C9, 0xA129, 0xC8C39, 0, 0, 0, 0},
+        {0x1678D, 0x1678D, 0x1678D, 0x1678D, 0x99FD, 0xA15D, 0xC8C6D, 0, 0, 0, 0},
+        {0x1C2FF, 0, 0, 0, 0, 0, 0, 0x1AC0F, 0x1C2FF, 0x120C3F, 0x120C3F},
+        {0x1CC60, 0x28070, 0x28070, 0x280D0, 0x1CC60, 0x1D320, 0xB3A0, 0x4A2F4, 0x4B354, 0x929C, 0x929C},
+        {0x2257D, 0, 0, 0, 0, 0, 0, 0x20E8D, 0x2257D, 0x166BD1, 0x166BD1},
+        {0x42EBE, 0x42EBE, 0x42EBE, 0x42F1E, 0xA43EE, 0x15C94A, 0x14C5FA, 0, 0, 0, 0},
+        {0x66680, 0xA9520, 0xA9520, 0xA9580, 0x66680, 0x5C530, 0x8E0B0, 0x102B00, 0xA3EB0, 0x13CCF0, 0x13CCF0},
+        {0x95918, 0x13018, 0x13018, 0x13018, 0x95918, 0x374A8, 0xC55A8, 0xEFBA0, 0x90F00, 0xFBE30, 0xFBE30},
+        {0xA4224, 0x42CF4, 0x42CF4, 0x42D54, 0xA4224, 0x15C780, 0x14C430, 0x20C34, 0x22324, 0x166978, 0x166978},
+        {0xA441F, 0x42EEF, 0x42EEF, 0x42F4F, 0xA441F, 0x15C97B, 0x14C62B, 0, 0, 0, 0},
+        {0xD1C48, 0x71088, 0x71088, 0x710E8, 0xD1C48, 0x8B138, 0xAD6A4, 0x1147F8, 0x1A75C8, 0x1D018, 0x1D018},
+        {0x104851, 0, 0, 0, 0, 0, 0, 0xB6101, 0x104851, 0, 0},
+        {0x104881, 0, 0, 0, 0, 0, 0, 0xB6131, 0x104881, 0, 0},
+        {0x104891, 0, 0, 0, 0, 0, 0, 0xB6141, 0x104891, 0, 0},
+        {0x1048B1, 0, 0, 0, 0, 0, 0, 0xB6161, 0x1048B1, 0, 0},
+        {0x113FC0, 0xDC5E0, 0xDC5E0, 0xDC640, 0x113FC0, 0xF32F0, 0xE0240, 0x128880, 0x112050, 0x368C0, 0x368C0},
+        {0x11F8F0, 0xAFF10, 0xAFF10, 0xAFF70, 0x11F8F0, 0x198DF0, 0x17C3E0, 0x196230, 0x190340, 0x1E65D0, 0x1E65F0},
+        {0x136E10, 0xC60A0, 0xC60A0, 0xC6100, 0x136E10, 0x10B1B0, 0x94BB0, 0x1F330, 0x20A20, 0x4C0B0, 0x4C0B0},
+        {0x13ACE0, 0xED7F0, 0xED7F0, 0xED850, 0x13ACE0, 0x10F080, 0x98A80, 0x154610, 0x13E1A0, 0x53F60, 0x53F60},
+        {0x16969D, 0, 0, 0, 0, 0, 0, 0, 0, 0x16967D, 0x16969D},
+        {0x16969E, 0, 0, 0, 0, 0, 0, 0, 0, 0x169692, 0x1696B2},
+        {0x16969F, 0, 0, 0, 0, 0, 0, 0, 0, 0x16810F, 0x16812F},
+        {0x1696A0, 0, 0, 0, 0, 0, 0, 0, 0, 0x16811F, 0x16813F},
+        {0x1696A1, 0, 0, 0, 0, 0, 0, 0, 0, 0x16813F, 0x16815F},
+        {0x19AED0, 0x1A02C0, 0x1A02C0, 0x1A0320, 0x19AED0, 0x193230, 0x195C80, 0x12ED80, 0x1CAAD0, 0x1D0500, 0x1D0520},
+        {0x1C7270, 0x1CC3C0, 0x1CC3C0, 0x1CC420, 0x1C7270, 0x1C21B0, 0x1C2BA0, 0x1EC900, 0x1ED170, 0x1EFCF0, 0x1EFD10},
+        {0x1C72C0, 0x1CC410, 0x1CC410, 0x1CC470, 0x1C72C0, 0x1C2200, 0x1C2BF0, 0x1EC950, 0x1ED1C0, 0x1EFD40, 0x1EFD60},
+        {0x1DDA12, 0x1E2432, 0x1E2432, 0x1E2492, 0x1DDA12, 0x1DBB02, 0x1DA912, 0x1B2B12, 0x1C1992, 0x1B8822, 0x1B8842},
+        {0x1FA5E0, 0x1FCCB0, 0x1FCCB0, 0x1FCD10, 0x1FA5E0, 0x7B7C, 0x1787F8, 0x7FD88, 0xCE558, 0x15ABE8, 0x15ABE8},
+        {0x1FA6C3, 0x1FCD93, 0x1FCD93, 0x1FCDF3, 0x1FA6C3, 0x7C5F, 0x1788DB, 0x7FE53, 0xCE623, 0x15ACB3, 0x15ACB3},
+        {0x21517F, 0x216BAF, 0x216BAF, 0x216C0F, 0x21517F, 0x212E4F, 0x84BF, 0x237548, 0x236FF8, 0x238E28, 0x238E48},
+        {0x2F5000, 0x2FC308, 0x2FB308, 0x2FC308, 0x2F5000, 0x2F8000, 0x3039A8, 0x3280B8, 0x329468, 0x329290, 0x329290},
+        {0x2F5050, 0x2FC358, 0x2FB358, 0x2FC358, 0x2F5050, 0x2F8050, 0x3039F8, 0x328108, 0x3294B8, 0x3292E0, 0x3292E0},
+        {0x2F5420, 0x2FC208, 0x2FB208, 0x2FC208, 0x2F5420, 0x2F8420, 0x3038A8, 0x32B310, 0x32C1D0, 0x33A880, 0x33A880},
+        {0x2F7F08, 0x2F8740, 0x2F7740, 0x2F8740, 0x2F7F08, 0x2F9348, 0x2FEDA8, 0x3288D8, 0x327B50, 0x32B6B0, 0x32B6B0},
+        {0x2F8890, 0x2F6E30, 0x2F5E30, 0x2F6E30, 0x2F8890, 0x2FD1E8, 0x3007C0, 0x32B448, 0x32CE48, 0x3306C0, 0x3306C0},
+        {0x2FF978, 0x300D88, 0x2FFD88, 0x300D88, 0x2FF978, 0x3029C8, 0x306A90, 0x331230, 0x3321A0, 0x3343F0, 0x3343F0},
+        {0x300D60, 0x2FDEE0, 0x2FCEE0, 0x2FDEE0, 0x300D60, 0x3061D8, 0x30A1F8, 0x3352E8, 0x336258, 0x338168, 0x338168},
+    };
+    if (!g_meshNativeProfile) return 0;
+    for (const auto& row : rows)
+        if (row[0] == rva) return row[1 + (g_meshNativeProfile - kMeshNativeProfiles)];
+    return 0;
 }
 
-// Addresses are accepted only for native images checked against their PDBs.
 static uintptr_t Mesh25BackendRva(uintptr_t rva)
 {
-    const auto* nt = ReadDwmImageHeaders(GetModuleHandleW(L"dwmcore.dll"));
-    if (!nt) return 0;
-    if (nt->FileHeader.TimeDateStamp == 0x4270570C && nt->OptionalHeader.SizeOfImage == 0x484000) return rva;
-    if (nt->FileHeader.TimeDateStamp != 0xDA621E8A || nt->OptionalHeader.SizeOfImage != 0x42E000) return 0;
-    switch (rva)
-    {
-            case 0x1FE18: return 0xC5610;
-            case 0x1FE93: return 0xC568C;
-            case 0x1FEC6: return 0xC56BF;
-            case 0x1FECD: return 0xC56C6;
-            case 0x2237C: return 0x42D41;
-            case 0x2245F: return 0x42E22;
-            case 0x547B0: return 0x463F0;
-            case 0x8CE90: return 0x31D10;
-            case 0x8CED9: return 0x31D59;
-            case 0x91F10: return 0x141F0;
-            case 0xBB814: return 0x73238;
-            case 0x105420: return 0x17BF0;
-            case 0x1054B3: return 0x17C83;
-            case 0x105526: return 0x17CF9;
-            case 0x1066C4: return 0x190E4;
-            case 0x10B667: return 0x1D3E8E;
-            case 0x10C670: return 0x2A580;
-            case 0x10C6FF: return 0x2A60F;
-            case 0x10C708: return 0x2A618;
-            case 0x10CE80: return 0x2AC10;
-            case 0x10D090: return 0x2AE20;
-            case 0x10D094: return 0x2AE24;
-            case 0x10D0C8: return 0x2AE58;
-            case 0x10D0DA: return 0x2AE6A;
-            case 0x10D0EC: return 0x2AE7C;
-            case 0x14D8F0: return 0x13C8D0;
-            case 0x14F5A0: return 0x166520;
-            case 0x1571D5: return 0x87979;
-            case 0x157231: return 0x879D0;
-            case 0x177BE8: return 0x1D3B4C;
-            case 0x177CEA: return 0x1D3C53;
-            case 0x177DB5: return 0x1D3D1E;
-            case 0x179308: return 0x1F8CB8;
-            case 0x179317: return 0x1F8CC7;
-            case 0x17935B: return 0x1F8D0B;
-            case 0x179362: return 0x1F8D12;
-            case 0x188E58: return 0x240700;
-            case 0x188EBD: return 0x240765;
-            case 0x188ED1: return 0x240779;
-            case 0x188EED: return 0x240795;
-            case 0x1AD620: return 0xB760;
-            case 0x1BA8D0: return 0x28200;
-            case 0x1E2760: return 0x1C3150;
-            case 0x1FE220: return 0x1DCC60;
-            case 0x1FF0E0: return 0x1DCC80;
-            case 0x22D0F0: return 0x20B5E0;
-            case 0x235270: return 0x211EC0;
-            case 0x235277: return 0x211EC7;
-            case 0x3295B8: return 0x2FB458;
-            case 0x32DDE0: return 0x2F9480;
-            case 0x3341A0: return 0x303E18;
-            case 0x3C3398: return 0x37FB18;
-            case 0x44C900: return 0x3F8890;
-        default: return 0;
-    }
+    // Columns: 8972, 9032, 9168, 9457, 9549, 9711, 9818, 9974, 10068, 10248. Zero means unavailable.
+    static constexpr DWORD rows[][1 + ARRAYSIZE(kMeshNativeProfiles)] = {
+        {0x1FE18, 0xC5610, 0xC5610, 0xC5670, 0x136380, 0x10A720, 0x94120, 0x1E728, 0x1FE18, 0x4B4A8, 0x4B4A8},
+        {0x1FE93, 0xC568C, 0xC568C, 0xC56EC, 0x1363FC, 0x10A79C, 0x9419C, 0x1E7A3, 0x1FE93, 0x4B523, 0x4B523},
+        {0x1FEC6, 0xC56BF, 0xC56BF, 0xC571F, 0x13642F, 0x10A7CF, 0x941CF, 0x1E7D6, 0x1FEC6, 0x4B556, 0x4B556},
+        {0x1FECD, 0xC56C6, 0xC56C6, 0xC5726, 0x136436, 0x10A7D6, 0x941D6, 0x1E7DD, 0x1FECD, 0x4B55D, 0x4B55D},
+        {0x2237C, 0x42D41, 0x42D41, 0x42DA1, 0xA4271, 0x15C7CD, 0x14C47D, 0x20C8C, 0x2237C, 0x1669D0, 0x1669D0},
+        {0x2245F, 0x42E22, 0x42E22, 0x42E82, 0xA4352, 0x15C8AE, 0x14C55E, 0x20D6F, 0x2245F, 0x166AB3, 0x166AB3},
+        {0x547B0, 0x463F0, 0x463F0, 0x46450, 0xA7920, 0x77B70, 0x2F910, 0x53750, 0x547B0, 0xA3130, 0xA3130},
+        {0x8CE90, 0x31D10, 0x31D10, 0x31D70, 0xE6550, 0xE32E0, 0xD05D0, 0xEBB30, 0x8CE90, 0x2EAE0, 0x2EAE0},
+        {0x8CED9, 0x31D59, 0x31D59, 0x31DB9, 0xE6599, 0xE3329, 0xD0619, 0xEBB79, 0x8CED9, 0x2EB29, 0x2EB29},
+        {0x91F10, 0x141F0, 0x141F0, 0x141F0, 0x96CC0, 0x38850, 0xC6790, 0xF0BB0, 0x91F10, 0xFCE10, 0xFCE10},
+        {0xBB814, 0x73238, 0x73238, 0x73298, 0x3AA58, 0x8D4FC, 0xAA73C, 0x6D078, 0xBB814, 0x307E4, 0x307E4},
+        {0x105420, 0x17BF0, 0x17BF0, 0x17BF0, 0xAE60, 0xB520, 0xCA030, 0xB6CD0, 0x105420, 0, 0},
+        {0x1054B3, 0x17C83, 0x17C83, 0x17C83, 0xAEF3, 0xB5B3, 0xCA0C3, 0xB6D63, 0x1054B3, 0, 0},
+        {0x105526, 0x17CF9, 0x17CF9, 0x17CF9, 0xAF69, 0xB629, 0xCA139, 0xB6DD6, 0x105526, 0, 0},
+        {0x1066C4, 0x190E4, 0x190E4, 0x190E4, 0xC354, 0xCA14, 0xCB524, 0xB7F74, 0x1066C4, 0x165414, 0x165414},
+        {0x10B667, 0x1D3E8E, 0x1D3E8E, 0x1D3EEE, 0x79BE, 0x800A, 0x1EE372, 0xBCF17, 0x10B667, 0x3B173, 0x3B173},
+        {0x10C670, 0x2A580, 0x2A580, 0x2A5E0, 0xE0100, 0xDCE90, 0xA82F0, 0xBDF20, 0x10C670, 0x16C370, 0x16C390},
+        {0x10C6FF, 0x2A60F, 0x2A60F, 0x2A66F, 0xE018F, 0xDCF1F, 0xA837F, 0xBDFAF, 0x10C6FF, 0x16C3FF, 0x16C41F},
+        {0x10C708, 0x2A618, 0x2A618, 0x2A678, 0xE0198, 0xDCF28, 0xA8388, 0xBDFB8, 0x10C708, 0x16C408, 0x16C428},
+        {0x10CE80, 0x2AC10, 0x2AC10, 0x2AC70, 0xE0760, 0xDD4F0, 0xA8950, 0xBE730, 0x10CE80, 0x16CB80, 0x16CBA0},
+        {0x10D090, 0x2AE20, 0x2AE20, 0x2AE80, 0xE0970, 0xDD700, 0xA8B60, 0xBE940, 0x10D090, 0x16CD90, 0x16CDB0},
+        {0x10D094, 0x2AE24, 0x2AE24, 0x2AE84, 0xE0974, 0xDD704, 0xA8B64, 0xBE944, 0x10D094, 0x16CD94, 0x16CDB4},
+        {0x10D0C8, 0x2AE58, 0x2AE58, 0x2AEB8, 0xE09A8, 0xDD738, 0xA8B98, 0xBE978, 0x10D0C8, 0x16CDC8, 0x16CDE8},
+        {0x10D0DA, 0x2AE6A, 0x2AE6A, 0x2AECA, 0xE09BA, 0xDD74A, 0xA8BAA, 0xBE98A, 0x10D0DA, 0x16CDDA, 0x16CDFA},
+        {0x10D0EC, 0x2AE7C, 0x2AE7C, 0x2AEDC, 0xE09CC, 0xDD75C, 0xA8BBC, 0xBE99C, 0x10D0EC, 0x16CDEC, 0x16CE0C},
+        {0x14D8F0, 0x13C8D0, 0x13C8D0, 0x13C930, 0x18ADD0, 0x14CC90, 0x1721D0, 0x162CF0, 0x14D8F0, 0x164F80, 0x164F80},
+        {0x14F5A0, 0x166520, 0x166520, 0x166580, 0x85160, 0x165480, 0x9CBA0, 0x1649A0, 0x14F5A0, 0x1DE480, 0x1DE4A0},
+        {0x1571D5, 0x87979, 0x87979, 0x879D9, 0x4E209, 0xA6EF9, 0x3CF19, 0x16C585, 0x1571D5, 0x1793E5, 0x179405},
+        {0x157231, 0x879D0, 0x879D0, 0x87A30, 0x4E260, 0xA6F50, 0x3CF70, 0x16C5E1, 0x157231, 0x179441, 0x179461},
+        {0x177BE8, 0x1D3B4C, 0x1D3B4C, 0x1D3BAC, 0x7A28, 0x8190, 0x1EE030, 0x18CDF8, 0x177BE8, 0x21F790, 0x21F7B0},
+        {0x177CEA, 0x1D3C53, 0x1D3C53, 0x1D3CB3, 0x7B2F, 0x8297, 0x1EE137, 0x18CEFA, 0x177CEA, 0x21F892, 0x21F8B2},
+        {0x177DB5, 0x1D3D1E, 0x1D3D1E, 0x1D3D7E, 0x7BFA, 0x8362, 0x1EE202, 0x18CFC5, 0x177DB5, 0, 0},
+        {0x179308, 0x1F8CB8, 0x1F8CB8, 0x1F8D18, 0x1F6838, 0x1F3088, 0x1F1AD8, 0x18E518, 0x179308, 0x216978, 0x216998},
+        {0x179317, 0x1F8CC7, 0x1F8CC7, 0x1F8D27, 0x1F6847, 0x1F3097, 0x1F1AE7, 0x18E527, 0x179317, 0x216987, 0x2169A7},
+        {0x17935B, 0x1F8D0B, 0x1F8D0B, 0x1F8D6B, 0x1F688B, 0x1F30DB, 0x1F1B2B, 0x18E56B, 0x17935B, 0x2169CB, 0x2169EB},
+        {0x179362, 0x1F8D12, 0x1F8D12, 0x1F8D72, 0x1F6892, 0x1F30E2, 0x1F1B32, 0x18E572, 0x179362, 0x2169D2, 0x2169F2},
+        {0x188E58, 0x240700, 0x240700, 0x240760, 0x23F5E4, 0x23FB20, 0x23E800, 0x1902A8, 0x188E58, 0x16ED4C, 0x16ED6C},
+        {0x188EBD, 0x240765, 0x240765, 0x2407C5, 0x23F649, 0x23FB85, 0x23E865, 0x19030D, 0x188EBD, 0x16EDB1, 0x16EDD1},
+        {0x188ED1, 0x240779, 0x240779, 0x2407D9, 0x23F65D, 0x23FB99, 0x23E879, 0x190321, 0x188ED1, 0x16EDC5, 0x16EDE5},
+        {0x188EED, 0x240795, 0x240795, 0x2407F5, 0x23F679, 0x23FBB5, 0x23E895, 0x19033D, 0x188EED, 0x16EDE1, 0x16EE01},
+        {0x1AD620, 0xB760, 0xB760, 0xB760, 0x13F6A0, 0x8F040, 0x17E310, 0x11A9A0, 0x1AD620, 0x14E20, 0x14E20},
+        {0x1BA8D0, 0x28200, 0x28200, 0x28260, 0x108A60, 0x19B420, 0x57170, 0x1ABA50, 0x1BA8D0, 0x1DB100, 0x1DB120},
+        {0x1E2760, 0x1C3150, 0x1C3150, 0x1C31B0, 0x1B9FA0, 0x1B5FF0, 0x1B5E90, 0x1E1EF0, 0x1E2760, 0x1E4540, 0x1E4560},
+        {0x1FE220, 0x1DCC60, 0x1DCC60, 0x1DCCC0, 0x1D7470, 0x1D3D40, 0x1D55B0, 0x1FDFD0, 0x1FE220, 0x1FD250, 0x1FD270},
+        {0x1FF0E0, 0x1DCC80, 0x1DCC80, 0x1DCCE0, 0x1D7490, 0x1D3D60, 0x1D55D0, 0x1FEEE0, 0x1FF0E0, 0x1FDAF0, 0x1FDB10},
+        {0x22D0F0, 0x20B5E0, 0x20B5E0, 0x20B640, 0x209E30, 0x207450, 0x204DF0, 0x22D0B0, 0x22D0F0, 0x22AFD0, 0x22AFF0},
+        {0x235270, 0x211EC0, 0x211EC0, 0x211F20, 0x210210, 0x20DE20, 0x20BF30, 0x2357C0, 0x235270, 0x2335C0, 0x2335E0},
+        {0x235277, 0x211EC7, 0x211EC7, 0x211F27, 0x210217, 0x20DE27, 0x20BF37, 0x2357C7, 0x235277, 0x2335C7, 0x2335E7},
+        {0x3295B8, 0x2FC458, 0x2FB458, 0x2FC458, 0x2F5150, 0x2F8150, 0x303AF8, 0x328208, 0x3295B8, 0x3293E0, 0x3293E0},
+        {0x32DDE0, 0x2FA480, 0x2F9480, 0x2FA480, 0x2F97A8, 0x2F8D88, 0x300130, 0x328AA8, 0x32DDE0, 0x329140, 0x329140},
+        {0x3341A0, 0x304C08, 0x303E18, 0x304C08, 0x303AF8, 0x3069F8, 0x30A910, 0x333230, 0x3341A0, 0x335FC8, 0x335FC8},
+        {0x3C3398, 0x380B18, 0x37FB18, 0x380B18, 0x38CC38, 0x38FC38, 0x393CC8, 0x3C2398, 0x3C3398, 0x3C5298, 0x3C5298},
+        {0x44C900, 0x3F9890, 0x3F8890, 0x3F9890, 0x40D890, 0x410890, 0x415890, 0x44B900, 0x44C900, 0x44E900, 0x44E900},
+    };
+    if (!g_meshNativeProfile) return 0;
+    for (const auto& row : rows)
+        if (row[0] == rva) return row[1 + (g_meshNativeProfile - kMeshNativeProfiles)];
+    return 0;
 }
 
 static void InitializeMesh25Renderer()
 {
-    const auto* core = ReadDwmImageHeaders(GetModuleHandleW(L"dwmcore.dll"));
-    const bool originalPair = g_dwmModuleLayout.timeDateStamp == 0x240E386A &&
-        g_dwmModuleLayout.sizeOfImage == 0x142000 && core &&
-        core->FileHeader.TimeDateStamp == 0x9A1AF3BA && core->OptionalHeader.SizeOfImage == 0x443000;
-    const bool updatedPair = g_dwmModuleLayout.timeDateStamp == 0x8A81DB9E &&
-        g_dwmModuleLayout.sizeOfImage == 0x150000 && core &&
-        core->FileHeader.TimeDateStamp == 0x4270570C && core->OptionalHeader.SizeOfImage == 0x484000;
-    const bool insiderPair = g_dwmModuleLayout.timeDateStamp == 0x2EA6D2FA &&
-        g_dwmModuleLayout.sizeOfImage == 0x13F000 && core &&
-        core->FileHeader.TimeDateStamp == 0xDA621E8A && core->OptionalHeader.SizeOfImage == 0x42E000;
-    if (!originalPair && !updatedPair && !insiderPair) return;
+    g_meshNativeProfile = FindMeshNativeProfile();
+    if (!g_meshNativeProfile) return;
+    Wh_Log(L"MESH NATIVE PROFILE: revision=%u backdropABI=%s",
+           g_meshNativeProfile->revision, Mesh25CoreRva(0xAE38) ? L"expanded" : L"desktop-crop");
 
     const WindhawkUtils::SYMBOL_HOOK udwmDllCaptureHooks[] = {
         {{L"public: static long __cdecl CapturedWindowRepresentation::Create("
@@ -3927,8 +3899,10 @@ static void InitializeMesh25Renderer()
         matchesCode(g_mesh25RedirectSource, 0x40394) &&
         matchesBytes(0x1CFB4, opacityField) && matchesBytes(0x403A7, redirectIds) &&
         InitializeMesh25SourceObserver();
-    if (g_mesh25SeparatedCaptureReady) g_nativeVisualSetOpacity = g_mesh25SetOpacity;
-    g_mesh25AcrylicReady = g_mesh25SeparatedCaptureReady && InitializeMesh25AcrylicBridge();
+    // A visible second copy is not a usable renderer.
+    g_mesh25Ready = g_mesh25Ready && g_mesh25SeparatedCaptureReady && g_mesh25ModernSourceReady;
+    if (g_mesh25Ready) g_nativeVisualSetOpacity = g_mesh25SetOpacity;
+    g_mesh25AcrylicReady = g_mesh25Ready && InitializeMesh25AcrylicBridge();
     Wh_Log(L"MESH 25H2 RENDERER: ready=%d capture=%d geometry=%d image=%d release=%d scene=%d",
            g_mesh25Ready, capture, geometry, image, release, scene);
     Wh_Log(L"MESH 25H2 TRANSITION SOURCE: nativeStartBounds=%d", g_mesh25TransitionBoundsReady);
@@ -5996,9 +5970,32 @@ static bool TryCoreMeshBackdropInput(CoreMaterialObservation& observation,
                                     const CoreBackdropSnapshot& hit, void* image,
                                     void* output, void*& result)
 {
+    if (!hit.valid || hit.image != image ||
+        hit.root != g_coreMaterialSourceRoot.load(std::memory_order_acquire)) return false;
+    CoreBackdropRequest direct;
+    struct RestoreRequest
+    {
+        CoreBackdropRequest* previous = g_coreBackdropRequest;
+        ~RestoreRequest() { g_coreBackdropRequest = previous; }
+    } restore;
+    if (!g_coreBackdropRequest && observation.bridgeContext &&
+        observation.bridgeContext == observation.drawContext && g_coreMeshFrame && g_coreMeshFrame->ready &&
+        g_coreMeshFrame->image == g_coreMaterialCurrentImage && g_coreMeshFrame->epoch == observation.bridgeEpoch &&
+        CurrentCoreMaterialObservation() == &observation)
+    {
+        CoreBackdropCoordinates capture;
+        if (!ReadCoreBackdropCoordinates(image, capture) || capture.transform[0] <= 0 ||
+            capture.transform[4] <= 0) return false;
+        direct = {&observation, observation.drawContext, g_coreMaterialCurrentImage, observation.bridgeEpoch,
+            {(capture.bounds.right - capture.bounds.left) / capture.transform[0],
+             (capture.bounds.bottom - capture.bounds.top) / capture.transform[4]}};
+        float draw[16]{};
+        if (!IsCurrentCoreBackdropRequest(direct, observation) ||
+            !ReadCoreBackdropMeshMapping(direct, *g_coreMeshFrame, capture, draw)) return false;
+        g_coreBackdropRequest = &direct;
+    }
     const auto* request = g_coreBackdropRequest;
-    if (!request || !IsCurrentCoreBackdropRequest(*request, observation) ||
-        !hit.valid || hit.image != image || hit.root != g_coreMaterialSourceRoot.load(std::memory_order_acquire)) return false;
+    if (!request || !IsCurrentCoreBackdropRequest(*request, observation)) return false;
     struct InputScope
     {
         alignas(16) BYTE input[0x68] = {};
@@ -6154,7 +6151,7 @@ static long __cdecl CoreImageRealizeHook(void* image, const void* targetInfo, vo
     auto* previousBudget = g_coreOwnedRenderBudget;
     g_coreOwnedRenderBudget = observe ? &budget : nullptr;
     const long result = g_coreImageRealizeOriginal(image, targetInfo, bitmap);
-    trace.bitmapReady = result >= 0 && ReadPointerMember(bitmap, 0);
+    trace.bitmapReady = observe && result >= 0 && ReadPointerMember(bitmap, 0);
     g_coreOwnedRenderBudget = previousBudget;
     --g_coreMaterialRealizeDepth;
     g_coreMaterialCurrentImage = previousImage;
@@ -6473,7 +6470,7 @@ Mesh25GetChannel_t g_mesh25GetChannel = nullptr;
 Mesh25GetResource_t g_mesh25GetResource = nullptr;
 Mesh25ReleaseChannel_t g_mesh25ReleaseChannel = nullptr;
 bool g_mesh25ChannelRegistryReady = false;
-bool g_mesh25ModernSourceReady = false;
+
 
 struct Mesh25MaterialScope
 {
@@ -6484,6 +6481,8 @@ struct Mesh25MaterialScope
     std::uint64_t key = 0;
     unsigned attempts = 0;
     unsigned validations = 0;
+    bool validatedTree = false;
+    bool directInput = false;
     CoreMeshFrame* frame = nullptr;
     void* graphContext = nullptr;
     CoreMaterialSizeF graphSize = {};
@@ -6525,10 +6524,10 @@ static void LogMesh25Material(const Mesh25MaterialScope& scope)
     {
         g_mesh25MaterialLogAt.store(now, std::memory_order_relaxed);
         Wh_Log(L"MESH 25H2 ACRYLIC: HWND=%p bound=%d stage=%s attempts=%u validations=%u "
-               L"screenStage=%s frame=%d graph=%.1fx%.1f passes=%u pixels=%llu interpolation=%u screenResult=0x%08X capture=%.0fx%.0f captureStage=%s sourcePixels=%llu output=%.0fx%.0f tiles=64",
+               L"screenStage=%s frame=%d direct=%d graph=%.1fx%.1f passes=%u pixels=%llu interpolation=%u screenResult=0x%08X capture=%.0fx%.0f captureStage=%s sourcePixels=%llu output=%.0fx%.0f tiles=64",
                g_coreMaterialTargetHwnd.load(std::memory_order_acquire),
                scope.bound, scope.stage, scope.attempts, scope.validations, scope.screenStage,
-               scope.geometryReady, scope.backdropGraphSize.width, scope.backdropGraphSize.height, scope.backdropPasses,
+               scope.geometryReady, scope.directInput, scope.backdropGraphSize.width, scope.backdropGraphSize.height, scope.backdropPasses,
                static_cast<unsigned long long>(scope.backdropPixels), scope.backdropInterpolation,
                static_cast<unsigned>(scope.backdropResult), scope.backdropCaptureSize.width, scope.backdropCaptureSize.height,
                scope.backdropCaptureStage, static_cast<unsigned long long>(scope.backdropSourcePixels),
@@ -6816,7 +6815,7 @@ static long __cdecl Mesh25ImageRealizeHook(void* image, const void* target, void
         ? RealizeMesh25BackdropFrame(image, target, bitmap, scope)
         : g_mesh25ImageRealizeOriginal(image, target, bitmap);
     g_mesh25MaterialScope = previousScope;
-    trace.bitmapReady = result >= 0 && ReadPointerMember(bitmap, 0);
+    trace.bitmapReady = observe && result >= 0 && ReadPointerMember(bitmap, 0);
     trace.frame.sourcePixels = scope.backdropSourcePixels;
     trace.frame.scratchPixels = scope.backdropPixels;
     if (scope.validations) LogMesh25Material(scope);
@@ -7484,6 +7483,7 @@ static long __cdecl Mesh25BviValidationHook(void* context, const void* bounds, v
         scope->context = context;
     }
     const long result = g_mesh25BviValidationOriginal(context, bounds, flag);
+    if (observe) scope->validatedTree = result >= 0;
     if (observe && result < 0)
     {
         scope->context = previous;
@@ -7498,9 +7498,10 @@ static long __cdecl Mesh25DrawVisualTreeHook(void* context, const void* tree, co
     auto* scope = g_mesh25MaterialScope;
     const bool observe = scope && !g_mesh25MaterialInCall && IsMesh25MaterialCurrent(*scope);
     void* previous = observe ? scope->context : nullptr;
-    if (observe) scope->context = context;
+    const bool validated = observe && scope->validatedTree;
+    if (observe) { scope->validatedTree = false; scope->context = context; }
     const long result = g_mesh25DrawVisualTreeOriginal(context, tree, bounds, occlusion, clearMode, drawFlag, root);
-    if (observe) scope->context = previous;
+    if (observe) { scope->context = previous; scope->validatedTree = validated; }
     return result;
 }
 
@@ -7530,11 +7531,13 @@ struct Mesh25BackdropCoordinates
 
 static bool ReadMesh25BackdropCoordinates(const void* image, Mesh25BackdropCoordinates& value)
 {
-    if (ReadPointerMember(image, 0) != g_mesh25BackdropResourceVtable || !IsReadableMemory(image, 0x878)) return false;
+    const size_t transformOffset = g_meshDesktopCropOnly ? 0x904 : 0x854;
+    if (ReadPointerMember(image, 0) != g_mesh25BackdropResourceVtable ||
+        !IsReadableMemory(image, transformOffset + sizeof(value.transform))) return false;
     const auto* bytes = static_cast<const BYTE*>(image);
     std::memcpy(&value.bounds, bytes + 0x60, sizeof(value.bounds));
     std::memcpy(&value.viewbox, bytes + 0x828, sizeof(value.viewbox));
-    std::memcpy(value.transform, bytes + 0x854, sizeof(value.transform));
+    std::memcpy(value.transform, bytes + transformOffset, sizeof(value.transform));
     for (const auto& rect : {value.bounds, value.viewbox})
         if (!std::isfinite(rect.left) || !std::isfinite(rect.top) || !std::isfinite(rect.right) ||
             !std::isfinite(rect.bottom) || rect.right <= rect.left || rect.bottom <= rect.top) return false;
@@ -7752,12 +7755,28 @@ static bool PlanMesh25BackdropCapture(const Mesh25MaterialScope& scope, const vo
     Mesh25BackdropCoordinates capture, source;
     CoreBackdropSizeU storage{};
     Mesh25BackdropWarp warp;
-    const auto metadata = ReadCoreMaterialInputMetadata(input);
+    auto metadata = ReadCoreMaterialInputMetadata(input);
     float draw[16]{};
     CoreMaterialSizeF domain;
     if (!ReadMesh25BackdropCoordinates(captured, capture) || !ReadMesh25BackdropCoordinates(desktop, source) ||
-        !ReadMesh25BackdropDomain(scope, draw, domain) || g_mesh25BitmapSize(input, &storage) != &storage ||
-        !PlanMesh25BackdropWarp(scope, captured, desktop, metadata, storage, {64, 64}, 1, 1, false, warp)) return false;
+        !ReadMesh25BackdropDomain(scope, draw, domain)) return false;
+    if (input)
+    {
+        if (g_mesh25BitmapSize(input, &storage) != &storage) return false;
+    }
+    else
+    {
+        // Coverage planning needs only a coordinate system. No bitmap is
+        // sampled until the independent expanded desktop image is realized.
+        const float w = source.bounds.right - source.bounds.left;
+        const float h = source.bounds.bottom - source.bounds.top;
+        if (w < 1 || h < 1 || w > 8192 || h > 8192) return false;
+        metadata = {};
+        metadata.readable = true;
+        metadata.bounds[2] = w; metadata.bounds[3] = h;
+        storage = {static_cast<unsigned>(std::ceil(w)), static_cast<unsigned>(std::ceil(h))};
+    }
+    if (!PlanMesh25BackdropWarp(scope, captured, desktop, metadata, storage, {64, 64}, 1, 1, false, warp)) return false;
     plan.offsetX = source.transform[6] - capture.transform[6];
     plan.offsetY = source.transform[7] - capture.transform[7];
     const double width = source.bounds.right - source.bounds.left;
@@ -7850,6 +7869,7 @@ struct Mesh25OwnedBackdrop
 static bool PrepareMesh25ExpandedBackdrop(Mesh25MaterialScope& scope, void* desktop,
                                            Mesh25BackdropCapture& plan, Mesh25OwnedBackdrop& owned)
 {
+    if (g_meshDesktopCropOnly || !g_mesh25BackdropValidate || !g_mesh25BackdropValid) return false;
     scope.stage = L"ScreenSpaceCaptureOwner";
     void* owner = ReadPointerMember(scope.context, 0xC90);
     void* root = ReadPointerMember(desktop, 0x88);
@@ -8067,6 +8087,37 @@ static long __cdecl Mesh25SubgraphsHook(void* graph, void* context, const CoreMa
     return result;
 }
 
+// System backdrops can request their input outside RenderSubgraphs. Derive
+// the domain from the current validated draw, never the previous graph.
+struct Mesh25InputDomain
+{
+    Mesh25MaterialScope& scope;
+    bool installed = false;
+    explicit Mesh25InputDomain(Mesh25MaterialScope& s, const void* image) : scope(s)
+    {
+        if (s.graphContext || !s.context || !s.validatedTree || !s.frame || !s.frame->ready ||
+            s.frame->image != s.image || s.frame->epoch != s.epoch || !IsMesh25MaterialCurrent(s) ||
+            !g_mesh25BackdropRenderReady.load(std::memory_order_acquire)) return;
+        Mesh25BackdropCoordinates capture;
+        float draw[16]{};
+        if (!ReadMesh25BackdropCoordinates(image, capture) || !ReadMesh25DrawTransform(s.context, draw) ||
+            std::abs(draw[0] - capture.transform[0]) > 0.0001 ||
+            std::abs(draw[5] - capture.transform[4]) > 0.0001 ||
+            draw[12] < s.frame->columns[1] - 1 || draw[13] < s.frame->rows[1] - 1) return;
+        const float width = (capture.bounds.right - capture.bounds.left) / draw[0];
+        const float height = (capture.bounds.bottom - capture.bounds.top) / draw[5];
+        if (!std::isfinite(width) || !std::isfinite(height) || width < 1 || height < 1 ||
+            width > 32768 || height > 32768) return;
+        s.graphContext = s.context;
+        s.graphSize = s.backdropGraphSize = {width, height};
+        installed = s.directInput = true;
+    }
+    ~Mesh25InputDomain()
+    {
+        if (installed) { scope.graphContext = nullptr; scope.graphSize = {}; }
+    }
+};
+
 static void* __cdecl Mesh25EffectInputHook(void* image, void* output)
 {
     void* result = g_mesh25EffectInputOriginal(image, output);
@@ -8094,24 +8145,61 @@ static void* __cdecl Mesh25EffectInputHook(void* image, void* output)
             g_mesh25MaterialInCall = previous;
         }
     } native;
+    Mesh25InputDomain domain(*scope, image);
     scope->stage = L"DesktopBitmap";
-    bool valid = g_mesh25BackdropValid(source, scope->target);
+    bool valid = !g_meshDesktopCropOnly && g_mesh25BackdropValid(source, scope->target);
     if (!valid && scope->attempts == 0)
     {
         ++scope->attempts;
         const long realized = g_mesh25ImageRealizeOriginal(source, scope->target, &native.bitmap);
-        valid = realized >= 0 && native.bitmap && g_mesh25BackdropValid(source, scope->target);
+        valid = realized >= 0 && native.bitmap &&
+            (g_meshDesktopCropOnly || g_mesh25BackdropValid(source, scope->target));
     }
-    if (!valid || !IsMesh25MaterialCurrent(*scope)) return result;
+    if (!IsMesh25MaterialCurrent(*scope)) return result;
+    if (!valid)
+    {
+        // A dirty desktop cache is common during resize and maximize. Only
+        // use it for bounds; the replacement owns a separately validated image.
+        Mesh25BackdropCapture coverage;
+        Mesh25OwnedBackdrop expanded;
+        scope->stage = L"DesktopBitmap";
+        if (!g_meshDesktopCropOnly && scope->graphContext == scope->context && scope->frame && scope->backdropPasses < 8 &&
+            g_mesh25BackdropRenderReady.load(std::memory_order_acquire) &&
+            PlanMesh25BackdropCapture(*scope, image, source, nullptr, coverage) &&
+            PrepareMesh25ExpandedBackdrop(*scope, source, coverage, expanded) &&
+            TryRenderMesh25Backdrop(*scope, image, expanded.image, expanded.input, output, &coverage))
+        {
+            scope->backdropCaptureStage = L"FreshDesktop";
+            if (trace) ++trace->screen;
+        }
+        else if (trace) trace->fallback = scope->stage;
+        return result;
+    }
     void* generated = g_mesh25EffectInputOriginal(source, native.input);
     native.constructed = true;
+    if (g_meshDesktopCropOnly)
+    {
+        const auto* realization = ReadPointerMember(native.input, 8);
+        const bool sameSource = ReadPointerMember(native.input, 0) == static_cast<const BYTE*>(source) + 0x48 &&
+            (realization == static_cast<const BYTE*>(native.bitmap) + 8 ||
+             (realization == static_cast<const BYTE*>(source) + 0x50 &&
+              ReadPointerMember(realization, 0) == g_mesh25BitmapRealizationVtable));
+        if (generated != native.input || !sameSource || !ReadCoreMaterialInputMetadata(native.input).readable)
+        {
+            if (trace) trace->fallback = L"DesktopIdentity";
+            return result;
+        }
+    }
     if (generated == native.input && IsMesh25MaterialCurrent(*scope))
     {
         Mesh25BackdropCapture coverage;
         Mesh25OwnedBackdrop expanded;
-        scope->stage = L"ScreenSpaceCoverage";
-        const bool prepared = g_mesh25BackdropRenderReady.load(std::memory_order_acquire) &&
-            scope->backdropPasses < 8 && PlanMesh25BackdropCapture(*scope, image, source, native.input, coverage) &&
+        scope->stage = !scope->frame ? L"MissingGeometry" :
+            !g_mesh25BackdropRenderReady.load(std::memory_order_acquire) ? L"RendererDisabled" :
+            scope->graphContext != scope->context ? L"MissingGraphDomain" : L"ScreenSpaceCoverage";
+        const bool prepared = !g_meshDesktopCropOnly && g_mesh25BackdropRenderReady.load(std::memory_order_acquire) &&
+            scope->graphContext == scope->context && scope->backdropPasses < 8 &&
+            PlanMesh25BackdropCapture(*scope, image, source, native.input, coverage) &&
             PrepareMesh25ExpandedBackdrop(*scope, source, coverage, expanded);
         scope->backdropCaptureStage = prepared ? L"Ready" : scope->stage;
         if (prepared &&
@@ -8148,7 +8236,7 @@ static void InitializeMesh25BackdropRenderer()
     if (!nt || !Mesh25BackendRva(0x188E58) ||
         !g_mesh25ModernSourceReady) return;
     const auto base = reinterpret_cast<uintptr_t>(core);
-    const bool insider = nt->FileHeader.TimeDateStamp == 0xDA621E8A;
+    const bool insider = g_meshNativeProfile->earlyLayout;
     CoreRenderSubgraphs_t graph = nullptr;
     const WindhawkUtils::SYMBOL_HOOK dwmcoreDllBackdropHooks[] = {
         {{L"public: static long __cdecl CBackdropVisualImage::Create(class CComposition *,class CVisual const *,class CVisualTreePath const &,bool,class CBackdropVisualImage * *)"}, &g_mesh25BackdropCreate, nullptr, true},
@@ -8172,7 +8260,8 @@ static void InitializeMesh25BackdropRenderer()
     WindhawkUtils::HookSymbols(core, dwmcoreDllBackdropHooks, ARRAYSIZE(dwmcoreDllBackdropHooks));
     bool ready =
         reinterpret_cast<uintptr_t>(g_mesh25BackdropCreate) == base + Mesh25BackendRva(0x177BE8) &&
-        reinterpret_cast<uintptr_t>(g_mesh25BackdropValidate) == base + Mesh25BackendRva(0x105420) &&
+        (g_meshDesktopCropOnly ? !g_mesh25BackdropValidate :
+            reinterpret_cast<uintptr_t>(g_mesh25BackdropValidate) == base + Mesh25BackendRva(0x105420)) &&
         reinterpret_cast<uintptr_t>(g_mesh25BackdropRegister) == base + Mesh25BackendRva(0x179308) &&
         reinterpret_cast<uintptr_t>(g_mesh25BackdropPush) == base + Mesh25BackendRva(0xBB814) &&
         reinterpret_cast<uintptr_t>(g_mesh25BackdropPop) == base + Mesh25BackendRva(0x8CE90) &&
@@ -8207,10 +8296,12 @@ static void InitializeMesh25BackdropRenderer()
     constexpr BYTE bytes1FE220[] = {0x33,0xC0,0x0F,0x57,0xC0,0x48,0x89,0x01};
     ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + Mesh25BackendRva(0x1FE220)), sizeof(bytes1FE220)) &&
         !std::memcmp(reinterpret_cast<void*>(base + Mesh25BackendRva(0x1FE220)), bytes1FE220, sizeof(bytes1FE220));
-    constexpr BYTE bytes235270[] = {0x48,0x8D,0x05,0x21,0xE1,0x18,0x00,0xC7};
-    constexpr BYTE insider_bytes235270[] = {0x48,0x8D,0x05,0x51,0xDC,0x16,0x00,0xC7};
-    ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + Mesh25BackendRva(0x235270)), sizeof(bytes235270)) &&
-        !std::memcmp(reinterpret_cast<void*>(base + Mesh25BackendRva(0x235270)), insider ? insider_bytes235270 : bytes235270, sizeof(bytes235270));
+    const auto* tagCode = reinterpret_cast<const BYTE*>(base + Mesh25BackendRva(0x235270));
+    int32_t tagDelta = 0;
+    if (!IsReadableMemory(tagCode, 8)) return;
+    std::memcpy(&tagDelta, tagCode + 3, 4);
+    ready = ready && tagCode[0] == 0x48 && tagCode[1] == 0x8D && tagCode[2] == 5 && tagCode[7] == 0xC7 &&
+        reinterpret_cast<uintptr_t>(tagCode) + 7 + tagDelta == base + Mesh25BackendRva(0x3C3398);
     constexpr BYTE bytes1FF0E0[] = {0x48,0x8D,0x41,0x20,0xC3};
     ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + Mesh25BackendRva(0x1FF0E0)), sizeof(bytes1FF0E0)) &&
         !std::memcmp(reinterpret_cast<void*>(base + Mesh25BackendRva(0x1FF0E0)), bytes1FF0E0, sizeof(bytes1FF0E0));
@@ -8254,8 +8345,9 @@ static void InitializeMesh25BackdropRenderer()
     ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + Mesh25BackendRva(0x10C708)), sizeof(bytes10C708)) &&
         !std::memcmp(reinterpret_cast<void*>(base + Mesh25BackendRva(0x10C708)), bytes10C708, sizeof(bytes10C708));
     constexpr BYTE bytes2237C[] = {0x48,0x8D,0x8B,0x54,0x08,0x00,0x00};
+    constexpr BYTE cropTransform[] = {0x48,0x8D,0x8B,0x04,0x09,0,0};
     ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + Mesh25BackendRva(0x2237C)), sizeof(bytes2237C)) &&
-        !std::memcmp(reinterpret_cast<void*>(base + Mesh25BackendRva(0x2237C)), bytes2237C, sizeof(bytes2237C));
+        !std::memcmp(reinterpret_cast<void*>(base + Mesh25BackendRva(0x2237C)), g_meshDesktopCropOnly ? cropTransform : bytes2237C, sizeof(bytes2237C));
     constexpr BYTE bytes2245F[] = {0x0F,0x10,0x83,0x28,0x08,0x00,0x00};
     ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + Mesh25BackendRva(0x2245F)), sizeof(bytes2245F)) &&
         !std::memcmp(reinterpret_cast<void*>(base + Mesh25BackendRva(0x2245F)), bytes2245F, sizeof(bytes2245F));
@@ -8265,35 +8357,38 @@ static void InitializeMesh25BackdropRenderer()
     constexpr BYTE capture177BE8[] = {0x48,0x8B,0xC4,0x48,0x89,0x58,0x08,0x48};
     ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + Mesh25BackendRva(0x177BE8)), sizeof(capture177BE8)) &&
         !std::memcmp(reinterpret_cast<void*>(base + Mesh25BackendRva(0x177BE8)), capture177BE8, sizeof(capture177BE8));
-    constexpr BYTE capture105420[] = {0x40,0x53,0x56,0x41,0x54,0x41,0x55,0x41,0x56};
-    ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + Mesh25BackendRva(0x105420)), sizeof(capture105420)) &&
-        !std::memcmp(reinterpret_cast<void*>(base + Mesh25BackendRva(0x105420)), capture105420, sizeof(capture105420));
-    constexpr BYTE capture179308[] = {0x48,0x89,0x5C,0x24,0x08,0x48,0x89,0x74};
-    ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + Mesh25BackendRva(0x179308)), sizeof(capture179308)) &&
-        !std::memcmp(reinterpret_cast<void*>(base + Mesh25BackendRva(0x179308)), capture179308, sizeof(capture179308));
-    constexpr BYTE capture177CEA[] = {0x4C,0x89,0x9F,0xE8,0x07,0x00,0x00};
-    constexpr BYTE insider_capture177CEA[] = {0x48,0x89,0x9E,0xE8,0x07,0x00,0x00};
-    ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + Mesh25BackendRva(0x177CEA)), sizeof(capture177CEA)) &&
-        !std::memcmp(reinterpret_cast<void*>(base + Mesh25BackendRva(0x177CEA)), insider ? insider_capture177CEA : capture177CEA, sizeof(capture177CEA));
-    constexpr BYTE capture177DB5[] = {0x88,0x87,0x9A,0x08,0x00,0x00};
-    constexpr BYTE insider_capture177DB5[] = {0x88,0x86,0x9A,0x08,0x00,0x00};
-    ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + Mesh25BackendRva(0x177DB5)), sizeof(capture177DB5)) &&
-        !std::memcmp(reinterpret_cast<void*>(base + Mesh25BackendRva(0x177DB5)), insider ? insider_capture177DB5 : capture177DB5, sizeof(capture177DB5));
-    constexpr BYTE capture1054B3[] = {0x4C,0x39,0x99,0x88,0x00,0x00,0x00};
-    ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + Mesh25BackendRva(0x1054B3)), sizeof(capture1054B3)) &&
-        !std::memcmp(reinterpret_cast<void*>(base + Mesh25BackendRva(0x1054B3)), capture1054B3, sizeof(capture1054B3));
-    constexpr BYTE capture105526[] = {0x41,0x0F,0x11,0x86,0x28,0x08,0x00,0x00};
-    ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + Mesh25BackendRva(0x105526)), sizeof(capture105526)) &&
-        !std::memcmp(reinterpret_cast<void*>(base + Mesh25BackendRva(0x105526)), capture105526, sizeof(capture105526));
-    constexpr BYTE capture179317[] = {0x48,0x8B,0x99,0x90,0x00,0x00,0x00};
-    ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + Mesh25BackendRva(0x179317)), sizeof(capture179317)) &&
-        !std::memcmp(reinterpret_cast<void*>(base + Mesh25BackendRva(0x179317)), capture179317, sizeof(capture179317));
-    constexpr BYTE capture17935B[] = {0x48,0x8B,0x87,0xF8,0x00,0x00,0x00};
-    ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + Mesh25BackendRva(0x17935B)), sizeof(capture17935B)) &&
-        !std::memcmp(reinterpret_cast<void*>(base + Mesh25BackendRva(0x17935B)), capture17935B, sizeof(capture17935B));
-    constexpr BYTE capture179362[] = {0x48,0x8B,0x48,0x18};
-    ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + Mesh25BackendRva(0x179362)), sizeof(capture179362)) &&
-        !std::memcmp(reinterpret_cast<void*>(base + Mesh25BackendRva(0x179362)), capture179362, sizeof(capture179362));
+    if (!g_meshDesktopCropOnly)
+    {
+        constexpr BYTE capture105420[] = {0x40,0x53,0x56,0x41,0x54,0x41,0x55,0x41,0x56};
+        ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + Mesh25BackendRva(0x105420)), sizeof(capture105420)) &&
+            !std::memcmp(reinterpret_cast<void*>(base + Mesh25BackendRva(0x105420)), capture105420, sizeof(capture105420));
+        constexpr BYTE capture179308[] = {0x48,0x89,0x5C,0x24,0x08,0x48,0x89,0x74};
+        ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + Mesh25BackendRva(0x179308)), sizeof(capture179308)) &&
+            !std::memcmp(reinterpret_cast<void*>(base + Mesh25BackendRva(0x179308)), capture179308, sizeof(capture179308));
+        constexpr BYTE capture177CEA[] = {0x4C,0x89,0x9F,0xE8,0x07,0x00,0x00};
+        constexpr BYTE insider_capture177CEA[] = {0x48,0x89,0x9E,0xE8,0x07,0x00,0x00};
+        ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + Mesh25BackendRva(0x177CEA)), sizeof(capture177CEA)) &&
+            !std::memcmp(reinterpret_cast<void*>(base + Mesh25BackendRva(0x177CEA)), insider ? insider_capture177CEA : capture177CEA, sizeof(capture177CEA));
+        constexpr BYTE capture177DB5[] = {0x88,0x87,0x9A,0x08,0x00,0x00};
+        constexpr BYTE insider_capture177DB5[] = {0x88,0x86,0x9A,0x08,0x00,0x00};
+        ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + Mesh25BackendRva(0x177DB5)), sizeof(capture177DB5)) &&
+            !std::memcmp(reinterpret_cast<void*>(base + Mesh25BackendRva(0x177DB5)), insider ? insider_capture177DB5 : capture177DB5, sizeof(capture177DB5));
+        constexpr BYTE capture1054B3[] = {0x4C,0x39,0x99,0x88,0x00,0x00,0x00};
+        ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + Mesh25BackendRva(0x1054B3)), sizeof(capture1054B3)) &&
+            !std::memcmp(reinterpret_cast<void*>(base + Mesh25BackendRva(0x1054B3)), capture1054B3, sizeof(capture1054B3));
+        constexpr BYTE capture105526[] = {0x41,0x0F,0x11,0x86,0x28,0x08,0x00,0x00};
+        ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + Mesh25BackendRva(0x105526)), sizeof(capture105526)) &&
+            !std::memcmp(reinterpret_cast<void*>(base + Mesh25BackendRva(0x105526)), capture105526, sizeof(capture105526));
+        constexpr BYTE capture179317[] = {0x48,0x8B,0x99,0x90,0x00,0x00,0x00};
+        ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + Mesh25BackendRva(0x179317)), sizeof(capture179317)) &&
+            !std::memcmp(reinterpret_cast<void*>(base + Mesh25BackendRva(0x179317)), capture179317, sizeof(capture179317));
+        constexpr BYTE capture17935B[] = {0x48,0x8B,0x87,0xF8,0x00,0x00,0x00};
+        ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + Mesh25BackendRva(0x17935B)), sizeof(capture17935B)) &&
+            !std::memcmp(reinterpret_cast<void*>(base + Mesh25BackendRva(0x17935B)), capture17935B, sizeof(capture17935B));
+        constexpr BYTE capture179362[] = {0x48,0x8B,0x48,0x18};
+        ready = ready && IsReadableMemory(reinterpret_cast<void*>(base + Mesh25BackendRva(0x179362)), sizeof(capture179362)) &&
+            !std::memcmp(reinterpret_cast<void*>(base + Mesh25BackendRva(0x179362)), capture179362, sizeof(capture179362));
+    }
     // The native consumer adds eight before retaining and querying the bitmap size.
     constexpr BYTE targetUpcast[] = {0x48,0x8D,0x5E,0x08};
     constexpr BYTE insider_targetUpcast[] = {0x49,0x8D,0x7E,0x08};
@@ -8355,10 +8450,11 @@ static bool InitializeMesh25AcrylicBridge()
         {{L"const CDesktopTreeData::`vftable'"}, &g_mesh25DesktopDataVtable, nullptr, true},
     };
     WindhawkUtils::HookSymbols(core, dwmcoreDllAcrylicHooks, ARRAYSIZE(dwmcoreDllAcrylicHooks));
-    const bool insider = Mesh25CoreRva(0x98F8) == 0x16688;
-    const auto matches = [base, insider](uintptr_t rva, const auto& bytes)
+    const bool insider = g_meshNativeProfile->earlyLayout;
+    g_meshDesktopCropOnly = !Mesh25CoreRva(0xAE38) && Mesh25CoreRva(0x16969D);
+    const auto matches = [base](uintptr_t rva, const auto& bytes)
     {
-        const auto* code = reinterpret_cast<const BYTE*>(base + (insider ? Mesh25CoreRva(rva) : rva));
+        const auto* code = reinterpret_cast<const BYTE*>(base + Mesh25CoreRva(rva));
         return IsReadableMemory(code, sizeof(bytes)) && !std::memcmp(code, bytes, sizeof(bytes));
     };
     constexpr BYTE inputSize[] = {0x44,0x8D,0x42,0x70};
@@ -8369,28 +8465,38 @@ static bool InitializeMesh25AcrylicBridge()
     constexpr BYTE visualData[] = {0x4D,0x8D,0x9E,0x48,0x01,0x00,0x00};
     constexpr BYTE imagePath[] = {0x4C,0x8B,0x82,0xF8,0x07,0x00,0x00,0x48,0x8B,0x92,0xF0,0x07,0x00,0x00};
     constexpr BYTE inputFlags[] = {0x66,0xC7,0x47,0x68,0x01,0x01,0xC6,0x47,0x6A,0x01};
-    const bool updated = Mesh25CoreRva(0x98F8) == 0x1047F0;
-    const bool fields = updated ? matches(0x1C2FF, inputSize) && matches(0x104851, updatedContext) &&
+    const bool updated = !insider;
+    constexpr BYTE visualOwner[] = {0x4C,0x8B,0xB1,0x90,0x0C,0x00,0x00};
+    constexpr BYTE visualOffset[] = {0x4C,0x8D,0x96,0x48,0x01,0x00,0x00};
+    constexpr BYTE visualRegistry[] = {0x49,0x8B,0x92,0x90,0,0,0,0x49,0x8B,0xBA,0x98,0,0,0};
+    constexpr BYTE visualPath[] = {0x4D,0x8B,0x88,0xF8,7,0,0,0x4D,0x8B,0x80,0xF0,7,0,0};
+    const bool fields = g_meshDesktopCropOnly ?
+        matches(0x1C2FF, inputSize) && matches(0x2257D, inputFlags) &&
+        matches(0x16969D, visualOwner) && matches(0x16969E, contextPath) &&
+        matches(0x16969F, visualOffset) && matches(0x1696A0, visualRegistry) &&
+        matches(0x1696A1, visualPath) :
+        updated ? matches(0x1C2FF, inputSize) && matches(0x104851, updatedContext) &&
         matches(0x104881, visualData) && matches(0x104891, updatedRegistry) &&
         matches(0x1048B1, imagePath) && matches(0x2257D, inputFlags) :
         matches(0xA441F, inputSize) && matches(0x99A0, contextPath) && matches(0x99D9, desktopRegistry);
     constexpr BYTE insider16729[] = {0x48,0x8B,0xB9,0x90,0x0C,0x00,0x00};
-    const bool check16729 = !insider || (IsReadableMemory(reinterpret_cast<void*>(base + 0x16729), sizeof(insider16729)) &&
-        !std::memcmp(reinterpret_cast<void*>(base + 0x16729), insider16729, sizeof(insider16729)));
+    const bool check16729 = !insider || (IsReadableMemory(reinterpret_cast<void*>(base + Mesh25CoreRva(0x16729)), sizeof(insider16729)) &&
+        !std::memcmp(reinterpret_cast<void*>(base + Mesh25CoreRva(0x16729)), insider16729, sizeof(insider16729)));
     constexpr BYTE insider16759[] = {0x4C,0x8D,0x9F,0x48,0x01,0x00,0x00};
-    const bool check16759 = !insider || (IsReadableMemory(reinterpret_cast<void*>(base + 0x16759), sizeof(insider16759)) &&
-        !std::memcmp(reinterpret_cast<void*>(base + 0x16759), insider16759, sizeof(insider16759)));
+    const bool check16759 = !insider || (IsReadableMemory(reinterpret_cast<void*>(base + Mesh25CoreRva(0x16759)), sizeof(insider16759)) &&
+        !std::memcmp(reinterpret_cast<void*>(base + Mesh25CoreRva(0x16759)), insider16759, sizeof(insider16759)));
     constexpr BYTE insider1678D[] = {0x4D,0x8B,0x82,0xF0,0x07,0x00,0x00,0x4D,0x8B,0x8A,0xF8,0x07,0x00,0x00};
-    const bool check1678D = !insider || (IsReadableMemory(reinterpret_cast<void*>(base + 0x1678D), sizeof(insider1678D)) &&
-        !std::memcmp(reinterpret_cast<void*>(base + 0x1678D), insider1678D, sizeof(insider1678D)));
+    const bool check1678D = !insider || (IsReadableMemory(reinterpret_cast<void*>(base + Mesh25CoreRva(0x1678D)), sizeof(insider1678D)) &&
+        !std::memcmp(reinterpret_cast<void*>(base + Mesh25CoreRva(0x1678D)), insider1678D, sizeof(insider1678D)));
     constexpr BYTE insider42EBE[] = {0x66,0xC7,0x47,0x68,0x01,0x01,0xC6,0x47,0x6A,0x01};
-    const bool check42EBE = !insider || (IsReadableMemory(reinterpret_cast<void*>(base + 0x42EBE), sizeof(insider42EBE)) &&
-        !std::memcmp(reinterpret_cast<void*>(base + 0x42EBE), insider42EBE, sizeof(insider42EBE)));
+    const bool check42EBE = !insider || (IsReadableMemory(reinterpret_cast<void*>(base + Mesh25CoreRva(0x42EBE)), sizeof(insider42EBE)) &&
+        !std::memcmp(reinterpret_cast<void*>(base + Mesh25CoreRva(0x42EBE)), insider42EBE, sizeof(insider42EBE)));
     const bool ready = fields && check16729 && check16759 && check1678D && check42EBE &&
         reinterpret_cast<uintptr_t>(draw) == base + Mesh25CoreRva(0x95918) &&
         reinterpret_cast<uintptr_t>(validate) == base + Mesh25CoreRva(0x98F8) &&
         reinterpret_cast<uintptr_t>(generate) == base + Mesh25CoreRva(0xA4224) &&
-        reinterpret_cast<uintptr_t>(g_mesh25BackdropValid) == base + Mesh25CoreRva(0xAE38) &&
+        (g_meshDesktopCropOnly ? !g_mesh25BackdropValid :
+            reinterpret_cast<uintptr_t>(g_mesh25BackdropValid) == base + Mesh25CoreRva(0xAE38)) &&
         reinterpret_cast<uintptr_t>(g_mesh25FindTreeData) == base + Mesh25CoreRva(0x113FC0) &&
         reinterpret_cast<uintptr_t>(g_mesh25InputAssign) == base + Mesh25CoreRva(0xD1C48) &&
         reinterpret_cast<uintptr_t>(g_mesh25InputDestroy) == base + Mesh25CoreRva(0x136E10) &&
@@ -8554,7 +8660,6 @@ static bool HasPresentedLiveMesh(HWND hwnd)
         g_nativeMeshSourcePending.load(std::memory_order_acquire) ||
         hwnd != g_nativeMeshHwnd.load(std::memory_order_acquire)) return false;
 
-    if (g_mesh25Ready) return true;
     const auto key = g_coreMaterialReadyKey.load(std::memory_order_acquire);
     return key && hwnd == g_coreMaterialTargetHwnd.load(std::memory_order_acquire) &&
            key == g_coreMaterialTargetKey.load(std::memory_order_acquire);
@@ -8622,19 +8727,14 @@ static void InitializeLiveMeshShellTransition()
                 !std::memcmp(base + Mesh25UdwmRva(rva), bytes, sizeof(bytes));
         };
         constexpr BYTE prefix[] = {0x48,0x83,0xEC,0x48,0x48,0x8B,0x09,0x48,0x8D,0x54,0x24,0x50};
-        constexpr BYTE caller[] = {0x49,0x8D,0x4D,0x18,0xE8,0x26,0xF9,0xFF,0xFF,0x84,0xC0,0x74,0x20};
-        constexpr BYTE completion[] = {0xE8,0xE4,0x02,0x00,0x00};
         constexpr BYTE captureBounds[] = {0x48,0x8D,0x56,0x4C,0x0F,0x10,0x00,0xF3,0x0F,0x7F,0x02};
         constexpr BYTE captureEntry[] = {0x48,0x89,0x5C,0x24,0x10,0x48,0x89,0x74,0x24,0x18};
         constexpr BYTE wrapper[] = {0x4D,0x89,0x51,0x20,0x4D,0x85,0xD2};
-        constexpr BYTE updatedCaller[] = {0x49,0x8D,0x4D,0x18,0xE8,0x3F,0x9B,0x05,0x00,0x84,0xC0,0x0F,0x84,0xC4,0xFE,0xFF,0xFF};
-        constexpr BYTE updatedCompletion[] = {0xE8,0xF4,0xDE,0xFF,0xFF};
-        const bool updated = g_dwmModuleLayout.timeDateStamp == 0x8A81DB9E;
-        constexpr BYTE insiderCaller[] = {0x49,0x8D,0x4D,0x18,0xE8,0xA2,0x07,0x00,0x00,0x84,0xC0,0x74,0x20};
-        constexpr BYTE insiderCompletion[] = {0xE8,0x34,0x5B,0xFD,0xFF};
-        const bool insider = g_dwmModuleLayout.timeDateStamp == 0x2EA6D2FA;
-        const bool nativeBranch = insider ? matches(0x14E79, insiderCaller) && matches(0x1506B, insiderCompletion) : updated ? matches(0x14E79, updatedCaller) && matches(0x1506B, updatedCompletion) :
-            matches(0x14E79, caller) && matches(0x1506B, completion);
+        const auto& profile = *g_meshNativeProfile;
+        const auto caller = base + Mesh25UdwmRva(0x14E79);
+        const size_t length = profile.earlyLayout ? 13 : 17;
+        const bool nativeBranch = IsDwmExecutableAddress(caller) && IsReadableMemory(caller, length) &&
+            !std::memcmp(caller, profile.caller, length) && matches(0x1506B, profile.completion);
         const bool ready = matches(0x147A8, prefix) && nativeBranch && matches(0x15EC7, captureBounds) &&
             matches(0x16AA3, wrapper) && matches(0x15DFC, captureEntry) &&
             WindhawkUtils::SetFunctionHook(reinterpret_cast<Mesh25CaptureTransition_t>(
@@ -8814,15 +8914,23 @@ static void RestoreNativeOriginal(NativeMeshState& state)
     Wh_Log(L"MESH ORIGINAL RESTORED: HWND=%p propertyOwned=%d", state.hwnd, owned);
 }
 
-static bool MaintainNativeOriginalHide(NativeMeshState& state)
+static bool MaintainNativeOriginalHide(NativeMeshState& state, bool transition = false)
 {
     const auto key = state.materialKey;
     if (!key || key != g_coreMaterialTargetKey.load(std::memory_order_acquire)) return false;
     double current = 0.0;
     const size_t opacityOffset = state.uses25H2Capture ? 0x78 : 0xC0;
     if (state.originalHidden)
-        return g_coreMaterialReadyKey.load(std::memory_order_acquire) == key &&
-               ReadNativeOpacity(state.root, current, opacityOffset) && current == kNativeOriginalOpacity;
+    {
+        if (g_coreMaterialReadyKey.load(std::memory_order_acquire) != key ||
+            !ReadNativeOpacity(state.root, current, opacityOffset)) return false;
+        if (current == kNativeOriginalOpacity) return true;
+        if (!transition || !state.uses25H2Capture || current != 1.0 || state.originalOpacity != 1.0)
+            return false;
+        // The Shell reset the original during a live transition. Preserve the
+        // existing bitmap and recheck ownership before suppressing it again.
+        state.originalHidden = false;
+    }
     if (g_coreMaterialReadyKey.load(std::memory_order_acquire) != key)
     {
         const bool waiting = GetTickCount64() - state.attachedAt < 1500;
@@ -8842,6 +8950,8 @@ static bool MaintainNativeOriginalHide(NativeMeshState& state)
     if (!state.capturedRepresentation || !g_nativeVisualSetOpacity || !separate ||
         !ReadNativeOpacity(state.root, state.originalOpacity, opacityOffset) || state.originalOpacity != 1.0)
         return false;
+    if (g_coreMaterialReadyKey.load(std::memory_order_acquire) != key ||
+        g_coreMaterialTargetKey.load(std::memory_order_acquire) != key) return false;
     state.originalHidden = true;
     g_nativeVisualSetOpacity(state.root, kNativeOriginalOpacity);
     g_nativeMeshSourcePending.store(false, std::memory_order_release);
@@ -9371,7 +9481,18 @@ static void MaintainNativeMesh()
         DetachNativeMesh(L"source-changed");
     else
     {
-        if ((!state.uses25H2Capture || state.captureRoot) && !MaintainNativeOriginalHide(state))
+        bool transition = false;
+        if (state.uses25H2Capture && state.originalHidden)
+        {
+            AcquireSRWLockShared(&g_animationSlotsLock);
+            for (const auto& slot : g_animationSlots)
+                if (slot.active && !slot.retiring && slot.hwnd == state.hwnd &&
+                    slot.generation == state.meshGeneration && !slot.dragging &&
+                    (slot.meshWindowState || slot.meshPrepareUntil > GetTickCount64()))
+                { transition = true; break; }
+            ReleaseSRWLockShared(&g_animationSlotsLock);
+        }
+        if ((!state.uses25H2Capture || state.captureRoot) && !MaintainNativeOriginalHide(state, transition))
         {
             DetachNativeMesh(L"source-not-ready-or-native-opacity");
             return;
@@ -12526,7 +12647,8 @@ static void ApplyAnimationSlotTransform(int slotIndex, bool identityOnly)
         nativeMeshActive = slot.settings.rendererMode == RendererMode::Mesh &&
             g_nativeMeshActive.load(std::memory_order_acquire) &&
             g_nativeMeshHwnd.load(std::memory_order_acquire) == slot.hwnd &&
-            (!g_mesh25Ready || HasPresentedLiveMesh(slot.hwnd));
+            (!g_mesh25Ready || (!g_nativeMeshStopRequested.load(std::memory_order_acquire) &&
+                                !g_nativeMeshSourcePending.load(std::memory_order_acquire)));
         // Keep the source neutral once the native mesh has a usable frame.
         identityUpdate = (slot.mesh.geometrySprings ? !geometryBridge : nativeMeshActive) ||
                          slot.retiring || slot.meshIdentityPending ||
@@ -14886,7 +15008,7 @@ BOOL Wh_ModInit()
     g_meshWindowTransitionsReady.store(meshReady, std::memory_order_release);
     const bool usingMesh = GetSettingsSnapshot().rendererMode == RendererMode::Mesh;
     g_coreBackdropEnabled.store(usingMesh && mesh23Ready, std::memory_order_release);
-    const wchar_t* stage = g_mesh25Ready ? (g_dwmModuleLayout.timeDateStamp == 0x2EA6D2FA ? L"ready-26H2" : L"ready-25H2") :
+    const wchar_t* stage = g_mesh25Ready ? L"ready-24H2+" :
         !udwmSupported ? L"uDWM-build" : !coreSupported ? L"dwmcore-build" :
         !captureReady ? L"capture" : !materialsReady ? L"material" :
         !meshReady ? L"mesh-symbols" : L"ready";
