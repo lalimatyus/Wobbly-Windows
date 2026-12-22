@@ -2,7 +2,7 @@
 // @id              wobbly-windows
 // @name            Wobbly Windows
 // @description     The classic Compiz/KDE Plasma style Wobbly Windows effect for Windows 11!
-// @version         0.399
+// @version         0.400
 // @author          lalimatyus
 // @github          https://github.com/lalimatyus
 // @include         dwm.exe
@@ -4057,7 +4057,7 @@ struct MeshMaterialFrameTrace
 {
     bool refreshed = false;
     unsigned callbacks = 0, screen = 0, native = 0;
-    unsigned trees = 0, graphs = 0, direct = 0, reused = 0;
+    unsigned trees = 0, graphs = 0, direct = 0, reused = 0, targetUpdates = 0;
     size_t sourcePixels = 0, scratchPixels = 0;
     const wchar_t* fallback = L"None";
 };
@@ -4070,7 +4070,7 @@ struct MeshMaterialTraceTotals
     ULONGLONG epoch = 0, loggedAt = 0;
     unsigned frames = 0, missingBitmap = 0, noBackdropCallbacks = 0;
     unsigned refreshes = 0, refreshNoInput = 0;
-    unsigned trees = 0, graphs = 0, direct = 0, reused = 0;
+    unsigned trees = 0, graphs = 0, direct = 0, reused = 0, targetUpdates = 0;
     unsigned callbacks = 0, screen = 0, native = 0, unchanged = 0, epochs = 0;
     size_t sourcePixels = 0, scratchPixels = 0;
     double cpuMaxMs = 0;
@@ -4081,10 +4081,10 @@ struct MeshMaterialTraceTotals
         Wh_Log(L"MESH MATERIAL FRAMES: HWND=%p build=%s frames=%u missingBitmap=%u noBackdropCallbacks=%u "
                L"inputs=%u screen=%u native=%u unchanged=%u epochs=%u cpuMaxMs=%.3f "
                L"refreshes=%u refreshNoInput=%u trees=%u graphs=%u direct=%u reused=%u "
-               L"sourcePeak=%llu scratchPeak=%llu fallback=%s",
+               L"targetUpdates=%u sourcePeak=%llu scratchPeak=%llu fallback=%s",
                hwnd, modern ? L"24H2+" : L"23H2", frames, missingBitmap, noBackdropCallbacks,
                callbacks, screen, native, unchanged, epochs, cpuMaxMs, refreshes, refreshNoInput, trees, graphs, direct, reused,
-               static_cast<unsigned long long>(sourcePixels), static_cast<unsigned long long>(scratchPixels), fallback);
+               targetUpdates, static_cast<unsigned long long>(sourcePixels), static_cast<unsigned long long>(scratchPixels), fallback);
         const auto window = hwnd;
         const auto version = modern;
         const auto generation = epoch;
@@ -4127,6 +4127,7 @@ struct MeshMaterialCaptureTrace
         totals.noBackdropCallbacks += frame.callbacks == 0;
         totals.refreshes += frame.refreshed;
         totals.refreshNoInput += frame.refreshed && !frame.callbacks;
+        totals.targetUpdates += frame.targetUpdates;
         totals.trees += frame.trees; totals.graphs += frame.graphs;
         totals.direct += frame.direct; totals.reused += frame.reused;
         totals.callbacks += frame.callbacks; totals.screen += frame.screen; totals.native += frame.native;
@@ -4208,7 +4209,7 @@ struct Mesh25SourceObservation
     unsigned lastUpdateImageId = 0, lastUpdateSourceId = 0, lastUpdateChannelId = 0;
     unsigned registryCount = 0, registryChecked = 0;
     unsigned modernDraws = 0, legacyDraws = 0, modernCandidates = 0;
-    ULONGLONG submitted = 0, requested = 0, realized = 0;
+    ULONGLONG submitted = 0, boundRevision = 0, requested = 0, realized = 0;
     unsigned drawBindLogs = 0;
     ULONGLONG drawBindLogAt = 0;
     unsigned realizations = 0, selectedRealizations = 0, sourceRealizations = 0;
@@ -4929,7 +4930,7 @@ struct CoreMeshFrame
 {
     void* image = nullptr;
     ULONGLONG epoch = 0;
-    bool ready = false;
+    bool ready = false, refreshed = false;
     unsigned backdropPasses = 0;
     const wchar_t* stage = L"Unavailable";
     CoreMeshVertex vertices[kCoreMeshVertices] = {};
@@ -4939,9 +4940,8 @@ thread_local CoreMeshFrame* g_coreMeshFrame = nullptr;
 using MeshMarkDirty_t = void(__cdecl*)(void*);
 MeshMarkDirty_t g_coreMarkDirty = nullptr;
 
-// Invalidate just before realizing a changed mesh. Repeated passes for the
-// same geometry share the result. No DWM object is retained across calls.
-static void RefreshMeshMaterialFrame(MeshMarkDirty_t mark, const CoreMeshFrame& frame,
+// Invalidate at draw entry, before the renderer chooses a cached bitmap.
+static void RefreshMeshMaterialFrame(MeshMarkDirty_t mark, CoreMeshFrame& frame,
                                      void* image, ULONGLONG epoch)
 {
     if (!mark || !frame.ready || !image || frame.image != image || frame.epoch != epoch ||
@@ -4955,7 +4955,7 @@ static void RefreshMeshMaterialFrame(MeshMarkDirty_t mark, const CoreMeshFrame& 
     if (previousEpoch == epoch && !std::memcmp(previous, frame.vertices, sizeof(previous))) return;
     previousEpoch = epoch;
     std::memcpy(previous, frame.vertices, sizeof(previous));
-    if (g_meshMaterialFrameTrace) g_meshMaterialFrameTrace->refreshed = true;
+    frame.refreshed = true;
     mark(image);
 }
 
@@ -5029,7 +5029,12 @@ static long __cdecl CoreMeshDrawHook(void* context, void* geometry, void* image)
         !g_unloading.load(std::memory_order_acquire))
     {
         frame.ready = ValidateCoreMeshFrame(frame, vertices, vertexCount, indices, indexCount);
-        if (frame.ready) frame.stage = L"Ready";
+        if (frame.ready)
+        {
+            frame.stage = L"Ready";
+            if (!g_coreMaterialRealizeDepth)
+                RefreshMeshMaterialFrame(g_coreMarkDirty, frame, image, epoch);
+        }
     }
     return g_coreMeshDrawOriginal(context, geometry, image);
 }
@@ -5085,10 +5090,27 @@ static long __cdecl CoreRenderSubgraphsHook(void* graph, void* context,
                                           unsigned int index, void* cache)
 {
     CoreBackdropRequest request;
+    CoreMaterialObservation standalone;
+    auto* previousObservation = g_coreMaterialObservation;
     if (g_coreBackdropEnabled.load(std::memory_order_acquire) &&
         g_coreBackdropInputReady.load(std::memory_order_acquire))
     {
+        // A system backdrop graph may run outside DrawVisualTree. Only lend it
+        // the selected mesh for this call. BVI validation and exact root matching
+        // are still required before substituting an input.
+        if (!previousObservation && context && !g_coreBackdropBridgeInCall &&
+            g_coreMaterialRealizeDepth == 1 && g_coreMeshFrame && g_coreMeshFrame->ready &&
+            g_coreMeshFrame->image == g_coreMaterialCurrentImage &&
+            g_coreMaterialCurrentImage == g_coreMaterialSourceImage.load(std::memory_order_acquire) &&
+            g_coreMeshFrame->epoch == g_coreMaterialTargetEpoch.load(std::memory_order_acquire) &&
+            !g_unloading.load(std::memory_order_acquire))
+        {
+            standalone.bridgeEpoch = g_coreMeshFrame->epoch;
+            standalone.drawContext = context;
+            g_coreMaterialObservation = &standalone;
+        }
         request.observation = CurrentCoreMaterialObservation();
+        if (request.observation && g_meshMaterialFrameTrace) ++g_meshMaterialFrameTrace->graphs;
         request.context = context;
         request.image = g_coreMaterialCurrentImage;
         if (request.observation) request.epoch = request.observation->bridgeEpoch;
@@ -5099,6 +5121,7 @@ static long __cdecl CoreRenderSubgraphsHook(void* graph, void* context,
     g_coreBackdropRequest = &request;
     const long result = g_coreRenderSubgraphsOriginal(graph, context, size, brush, index, cache);
     g_coreBackdropRequest = previous;
+    g_coreMaterialObservation = previousObservation;
     return result;
 }
 
@@ -6027,6 +6050,7 @@ static bool TryCoreMeshBackdropInput(CoreMaterialObservation& observation,
         float draw[16]{};
         if (!IsCurrentCoreBackdropRequest(direct, observation) ||
             !ReadCoreBackdropMeshMapping(direct, *g_coreMeshFrame, capture, draw)) return false;
+        if (g_meshMaterialFrameTrace) ++g_meshMaterialFrameTrace->direct;
         g_coreBackdropRequest = &direct;
     }
     const auto* request = g_coreBackdropRequest;
@@ -6138,6 +6162,7 @@ static long __cdecl CoreDrawVisualTreeHook(void* context, const void* tree, cons
         g_coreMaterialObservation = previous;
         return result;
     }
+    if (g_meshMaterialFrameTrace) ++g_meshMaterialFrameTrace->trees;
     CoreMaterialObservation observation;
     observation.bridgeEpoch = epoch;
     observation.drawContext = context;
@@ -6188,8 +6213,8 @@ static long __cdecl CoreImageRealizeHook(void* image, const void* targetInfo, vo
     auto* previousBudget = g_coreOwnedRenderBudget;
     g_coreOwnedRenderBudget = observe ? &budget : nullptr;
     if (observe && g_coreMaterialRealizeDepth == 1 && g_coreMeshFrame &&
-        key == g_coreMaterialTargetKey.load(std::memory_order_acquire))
-        RefreshMeshMaterialFrame(g_coreMarkDirty, *g_coreMeshFrame, image, epoch);
+        g_coreMeshFrame->image == image && g_coreMeshFrame->epoch == epoch)
+        trace.frame.refreshed = std::exchange(g_coreMeshFrame->refreshed, false);
     const long result = g_coreImageRealizeOriginal(image, targetInfo, bitmap);
     trace.bitmapReady = observe && result >= 0 && ReadPointerMember(bitmap, 0);
     g_coreOwnedRenderBudget = previousBudget;
@@ -7072,7 +7097,8 @@ static void PublishMesh25GeometryProof(std::uint64_t key, ULONGLONG serial,
 }
 
 static bool MatchMesh25GeometryProof(const void* geometry, std::uint64_t key, ULONGLONG serial,
-                                     CoreBackdropSizeU& size, ULONGLONG* revision = nullptr)
+                                     CoreBackdropSizeU& size, ULONGLONG* revision = nullptr,
+                                     Mesh25GeometryProof* snapshot = nullptr)
 {
     if (ReadPointerMember(geometry, 0) != g_mesh25ModernGeometryVtable ||
         ReadMesh25SpanCount(geometry, 0x60, 12) != kCoreMeshVertices ||
@@ -7101,6 +7127,7 @@ static bool MatchMesh25GeometryProof(const void* geometry, std::uint64_t key, UL
             {
                 size = {proof.width, proof.height};
                 if (revision) *revision = proof.revision;
+                if (snapshot) *snapshot = proof;
                 matched = true;
                 break;
             }
@@ -7109,44 +7136,10 @@ static bool MatchMesh25GeometryProof(const void* geometry, std::uint64_t key, UL
     return matched;
 }
 
-static long RealizeMesh25BackdropFrame(void* image, const void* target, void** bitmap, Mesh25MaterialScope& scope)
-{
-    IUnknown* geometry = nullptr;
-    ULONGLONG serial = 0;
-    AcquireSRWLockShared(&g_coreMaterialTargetLock);
-    if (IsMesh25MaterialCurrent(scope) && g_mesh25ServerGeometry)
-    {
-        geometry = g_mesh25ServerGeometry;
-        geometry->AddRef();
-        serial = g_mesh25CaptureSerial;
-    }
-    ReleaseSRWLockShared(&g_coreMaterialTargetLock);
-    CoreMeshFrame frame;
-    CoreBackdropSizeU size{};
-    ULONGLONG revision = 0;
-    if (geometry && MatchMesh25GeometryProof(geometry, scope.key, serial, size, &revision))
-    {
-        CoreMeshVertex vertices[kCoreMeshVertices];
-        const auto* positions = static_cast<const NativeMeshPoint3F*>(ReadPointerMember(geometry, 0x60));
-        const auto* texture = static_cast<const NativeMeshPoint2F*>(ReadPointerMember(geometry, 0x78));
-        for (unsigned i = 0; i < kCoreMeshVertices; ++i)
-            vertices[i] = {positions[i].x, positions[i].y, positions[i].z, 0xFFFFFFFFu, texture[i].x, texture[i].y, 0, 0};
-        frame.image = image;
-        frame.epoch = scope.epoch;
-        frame.ready = ValidateCoreMeshFrame(frame, vertices, kCoreMeshVertices,
-            static_cast<const unsigned*>(ReadPointerMember(geometry, 0x90)), kCoreMeshIndices);
-        if (frame.ready) { scope.frame = &frame; scope.geometryReady = true; }
-    }
-    if (scope.frame && g_mesh25MaterialScope == &scope && !g_mesh25MaterialInCall)
-        scope.revision = revision;
-    const long result = g_mesh25ImageRealizeOriginal(image, target, bitmap);
-    scope.frame = nullptr;
-    if (geometry) geometry->Release();
-    return result;
-}
-
 struct Mesh25DrawCapture
 {
+    static inline thread_local const Mesh25DrawCapture* current = nullptr;
+    IUnknown* geometry = nullptr; // Borrowed only inside the native draw.
     IUnknown* image = nullptr;
     void* root = nullptr;
     std::uint64_t key = 0;
@@ -7160,6 +7153,53 @@ struct Mesh25DrawCapture
     void* realizationType = nullptr;
     ~Mesh25DrawCapture() { if (image) image->Release(); }
 };
+
+template<typename Render>
+static long WithMesh25BackdropFrame(void* image, Mesh25MaterialScope& scope, Render render)
+{
+    IUnknown* geometry = nullptr;
+    ULONGLONG serial = 0;
+    AcquireSRWLockShared(&g_coreMaterialTargetLock);
+    const auto* draw = Mesh25DrawCapture::current;
+    if (IsMesh25MaterialCurrent(scope) && g_mesh25ServerGeometry)
+    {
+        // Synchronous lookups belong to this draw, even when another monitor
+        // has already submitted newer geometry for the same source.
+        geometry = draw && draw->image == image && draw->key == scope.key &&
+            draw->epoch == scope.epoch && draw->serial == g_mesh25CaptureSerial && draw->geometry
+            ? draw->geometry : g_mesh25ServerGeometry;
+        geometry->AddRef();
+        serial = g_mesh25CaptureSerial;
+    }
+    ReleaseSRWLockShared(&g_coreMaterialTargetLock);
+    CoreMeshFrame frame;
+    CoreBackdropSizeU size{};
+    Mesh25GeometryProof proof;
+    if (geometry && MatchMesh25GeometryProof(geometry, scope.key, serial, size, nullptr, &proof))
+    {
+        // Use the very positions and UVs we matched, even if another output redraws.
+        CoreMeshVertex vertices[kCoreMeshVertices];
+        for (unsigned i = 0; i < kCoreMeshVertices; ++i)
+            vertices[i] = {proof.positions[3*i], proof.positions[3*i+1], proof.positions[3*i+2],
+                           0xFFFFFFFFu, proof.texture[2*i], proof.texture[2*i+1], 0, 0};
+        frame.image = image;
+        frame.epoch = scope.epoch;
+        frame.ready = ValidateCoreMeshFrame(frame, vertices, kCoreMeshVertices,
+            static_cast<const unsigned*>(ReadPointerMember(geometry, 0x90)), kCoreMeshIndices);
+        if (frame.ready) { scope.frame = &frame; scope.geometryReady = true; }
+    }
+    if (scope.frame && g_mesh25MaterialScope == &scope && !g_mesh25MaterialInCall)
+        scope.revision = proof.revision;
+    const long result = render();
+    scope.frame = nullptr;
+    if (geometry) geometry->Release();
+    return result;
+}
+
+static long RealizeMesh25BackdropFrame(void* image, const void* target, void** bitmap, Mesh25MaterialScope& scope)
+{
+    return WithMesh25BackdropFrame(image, scope, [&] { return g_mesh25ImageRealizeOriginal(image, target, bitmap); });
+}
 
 static void* Mesh25ImageFromBitmapInterface(void* pointer, size_t offset, const void* type)
 {
@@ -7230,16 +7270,20 @@ static void BindMesh25DrawCapture(const void* geometry, const void* effect, Mesh
             g_coreMaterialSourceImage.store(image, std::memory_order_release);
             capture.changed = true;
         }
-        if (retainedGeometry && retainedGeometry != g_mesh25ServerGeometry)
+        auto& sample = g_mesh25SourceObservation;
+        // A replay on another output must not roll the material back a frame.
+        const bool current = capture.changed || revision >= sample.boundRevision;
+        if (current) sample.boundRevision = revision;
+        if (current && retainedGeometry && retainedGeometry != g_mesh25ServerGeometry)
         {
             retiredGeometry = std::exchange(g_mesh25ServerGeometry, retainedGeometry);
             retainedGeometry = nullptr;
         }
+        capture.geometry = static_cast<IUnknown*>(const_cast<void*>(geometry));
         capture.key = key;
         capture.epoch = g_coreMaterialTargetEpoch.load(std::memory_order_relaxed);
         capture.root = source;
         capture.stage = L"Bound";
-        auto& sample = g_mesh25SourceObservation;
         // A draw can be replayed for multiple outputs. Invalidate once at the
         // draw boundary, never from inside EnsureRenderTargetBitmap.
         refresh = capture.changed || (g_mesh25ServerGeometry &&
@@ -7322,7 +7366,10 @@ static long __cdecl Mesh25ModernDrawHook(void* builder, const void* geometry, vo
     ObserveMesh25Draw(true, geometry, effect);
     Mesh25DrawCapture capture;
     BindMesh25DrawCapture(geometry, effect, capture);
+    const auto* previous = Mesh25DrawCapture::current;
+    Mesh25DrawCapture::current = capture.key ? &capture : nullptr;
     const long result = g_mesh25ModernDrawOriginal(builder, geometry, effect);
+    Mesh25DrawCapture::current = previous;
     CompleteMesh25DrawCapture(capture, result);
     LogMesh25DrawCapture(capture, result);
     return result;
@@ -8285,6 +8332,7 @@ static void* __cdecl Mesh25EffectInputHook(void* image, void* output)
         if (!IsReadableMemory(target, 24)) return result;
     }
     bool valid = !g_meshDesktopCropOnly && g_mesh25BackdropValid(source, target);
+    const bool requireIdentity = g_meshDesktopCropOnly || (domain.installed && !valid);
     // A caption and body can own different desktop images in the same pass.
     const auto identity = reinterpret_cast<uintptr_t>(source);
     if (!valid && scope->attempts < 2 && identity != scope->firstAttempt)
@@ -8293,7 +8341,7 @@ static void* __cdecl Mesh25EffectInputHook(void* image, void* output)
         ++scope->attempts;
         const long realized = g_mesh25ImageRealizeOriginal(source, target, &native.bitmap);
         valid = realized >= 0 && native.bitmap &&
-            (g_meshDesktopCropOnly || g_mesh25BackdropValid(source, target));
+            (requireIdentity || g_mesh25BackdropValid(source, target));
     }
     if (!IsMesh25MaterialCurrent(*scope)) return result;
     if (!valid)
@@ -8317,7 +8365,7 @@ static void* __cdecl Mesh25EffectInputHook(void* image, void* output)
     }
     void* generated = g_mesh25EffectInputOriginal(source, native.input);
     native.constructed = true;
-    if (g_meshDesktopCropOnly)
+    if (requireIdentity)
     {
         const auto* realization = ReadPointerMember(native.input, 8);
         const bool sameSource = ReadPointerMember(native.input, 0) == static_cast<const BYTE*>(source) + 0x48 &&
@@ -8332,6 +8380,14 @@ static void* __cdecl Mesh25EffectInputHook(void* image, void* output)
     }
     if (generated == native.input && IsMesh25MaterialCurrent(*scope))
     {
+        // Direct system backdrop inputs need not support a second, enlarged capture.
+        // Sample their verified current desktop bitmap before attempting expansion.
+        if (domain.installed && TryRenderMesh25Backdrop(*scope, image, source, native.input, output))
+        {
+            scope->backdropCaptureStage = L"DirectDesktop";
+            if (trace) { ++trace->screen; ++trace->reused; }
+            return result;
+        }
         Mesh25BackdropCapture coverage;
         Mesh25OwnedBackdrop expanded;
         scope->stage = !scope->frame ? L"MissingGeometry" :
@@ -8351,7 +8407,7 @@ static void* __cdecl Mesh25EffectInputHook(void* image, void* output)
             return result;
         }
         // Reuse a sufficient live crop, or keep it as the expansion fallback.
-        if (TryRenderMesh25Backdrop(*scope, image, source, native.input, output))
+        if (!domain.installed && TryRenderMesh25Backdrop(*scope, image, source, native.input, output))
         {
             if (trace)
             {
@@ -8556,6 +8612,67 @@ static void InitializeMesh25BackdropRenderer()
     Wh_Log(L"MESH 25H2 SCREEN BACKDROP: ready=%d filtered=1 nativeGeometry=1 maxPasses=8", ready);
 }
 
+// Desktop-crop builds can repaint a cached target independently of the bitmap lookup.
+// Scope that paint to the already verified live image. Lookup alone publishes readiness.
+using Mesh25TargetUpdate_t = long(__cdecl*)(void*, const void*, int, const void*);
+Mesh25TargetUpdate_t g_mesh25TargetUpdateOriginal = nullptr;
+
+static long __cdecl Mesh25TargetUpdateHook(void* self, const void* rect, int stretch, const void* target)
+{
+    const auto paint = [&] { return g_mesh25TargetUpdateOriginal(self, rect, stretch, target); };
+    if (!g_mesh25AcrylicReady || g_mesh25MaterialInCall || !self || !target ||
+        g_unloading.load(std::memory_order_acquire)) return paint();
+    auto* previous = g_mesh25MaterialScope;
+    if (previous)
+    {
+        if (previous->image == ReadPointerMember(self, 0) && IsMesh25MaterialCurrent(*previous))
+        {
+            if (g_meshMaterialFrameTrace) ++g_meshMaterialFrameTrace->targetUpdates;
+            return paint();
+        }
+        // A nested target owned by another image cannot borrow our draw context.
+        g_mesh25MaterialScope = nullptr;
+        const long result = paint();
+        g_mesh25MaterialScope = previous;
+        return result;
+    }
+    const auto epoch = g_coreMaterialTargetEpoch.load(std::memory_order_acquire);
+    void* image = g_coreMaterialSourceImage.load(std::memory_order_acquire);
+    if (!image || ReadPointerMember(self, 0) != image) return paint();
+    const auto key = g_coreMaterialTargetKey.load(std::memory_order_acquire);
+    const auto* root = g_coreMaterialSourceRoot.load(std::memory_order_acquire);
+    Mesh25MaterialScope scope{image, target, nullptr, epoch, key};
+    if (!root || !IsMesh25MaterialCurrent(scope) ||
+        ReadPointerMember(image, 0) != g_mesh25CachedResourceVtable ||
+        ReadPointerMember(image, 0x88) != root) return paint();
+
+    MeshMaterialCaptureTrace trace(g_coreMaterialTargetHwnd.load(std::memory_order_acquire), epoch, true);
+    trace.frame.targetUpdates = 1;
+    g_mesh25MaterialScope = &scope;
+    const long result = WithMesh25BackdropFrame(image, scope, paint);
+    g_mesh25MaterialScope = nullptr;
+    trace.bitmapReady = result >= 0;
+    trace.frame.sourcePixels = scope.backdropSourcePixels;
+    trace.frame.scratchPixels = scope.backdropPixels;
+    if (scope.validations) LogMesh25Material(scope);
+    return result;
+}
+
+static bool VerifyMesh25TargetUpdate(uintptr_t base, unsigned revision, const BYTE* code, uintptr_t draw)
+{
+    const uintptr_t rva = revision == 10248 ? 0x252400 : revision == 10068 ? 0x2523E0 : 0;
+    constexpr BYTE entry[] = {0x48,0x89,0x5C,0x24,0x10,0x55,0x56,0x57,0x41,0x54,0x41,0x55,0x41,0x56,0x41,0x57};
+    constexpr BYTE self[] = {0x48,0x8B,0xF1};
+    constexpr BYTE owner[] = {0x48,0x8B,0x0E,0x48,0x8B,0xD8};
+    if (!rva || !code || reinterpret_cast<uintptr_t>(code) != base + rva ||
+        !IsReadableMemory(code, 0x8E1) || std::memcmp(code, entry, sizeof(entry)) ||
+        std::memcmp(code + 0x46, self, sizeof(self)) || std::memcmp(code + 0x891, owner, sizeof(owner)) ||
+        code[0x8DC] != 0xE8) return false;
+    int32_t delta = 0;
+    std::memcpy(&delta, code + 0x8DD, sizeof(delta));
+    return base + rva + 0x8E1 + delta == draw;
+}
+
 static bool InitializeMesh25AcrylicBridge()
 {
     HMODULE core = GetModuleHandleW(L"dwmcore.dll");
@@ -8563,7 +8680,12 @@ static bool InitializeMesh25AcrylicBridge()
     CoreMaterialInput_t validate = nullptr;
     CoreDrawVisualTree_t draw = nullptr;
     CoreBackdropEffectInput_t generate = nullptr;
+    Mesh25TargetUpdate_t updateTarget = nullptr;
     const WindhawkUtils::SYMBOL_HOOK dwmcoreDllAcrylicHooks[] = {
+        {{L"public: long __cdecl CCachedVisualImage::CCachedTarget::Update("
+           L"class TMilRect_<float,struct D2D_RECT_F,struct D3D_RECT_F,struct D2D_POINTANDSIZE_F,"
+           L"struct RectUniqueness::NotNeeded> const &,enum MilStretch::Enum,class RenderTargetInfo const &)"},
+         &updateTarget, nullptr, true},
         {{L"public: long __cdecl CDrawingContext::DrawVisualTree("
            L"class CVisualTree const *,class TMil3DRect<float,class TMilRect_<float,"
            L"struct D2D_RECT_F,struct D3D_RECT_F,struct D2D_POINTANDSIZE_F,struct RectUniqueness::NotNeeded>,"
@@ -8654,6 +8776,15 @@ static bool InitializeMesh25AcrylicBridge()
         WindhawkUtils::SetFunctionHook(validate, Mesh25BviValidationHook, &g_mesh25BviValidationOriginal) &&
         WindhawkUtils::SetFunctionHook(generate, Mesh25EffectInputHook, &g_mesh25EffectInputOriginal);
     if (ready) InitializeMesh25BackdropRenderer();
+    if (ready && g_meshDesktopCropOnly && g_mesh25BackdropRenderReady.load(std::memory_order_acquire))
+    {
+        const bool verified = VerifyMesh25TargetUpdate(base, g_meshNativeProfile->revision,
+            reinterpret_cast<const BYTE*>(updateTarget), reinterpret_cast<uintptr_t>(draw));
+        const bool hooked = verified && WindhawkUtils::SetFunctionHook(
+            updateTarget, Mesh25TargetUpdateHook, &g_mesh25TargetUpdateOriginal);
+        Wh_Log(L"MESH CACHED TARGET: revision=%u symbol=%d verified=%d hooked=%d",
+               g_meshNativeProfile->revision, updateTarget != nullptr, verified, hooked);
+    }
     return ready;
 }
 
@@ -8831,31 +8962,32 @@ static bool __cdecl ShellAnimationsEnabledHook(const void* state)
         return true;
     }
     if (!IsWindowVisible(hwnd) || IsIconic(hwnd) || !IsEligibleWindowForStateThrob(hwnd)) return true;
-    if (g_mesh25Ready && !ReadMesh25ShellTransitionBounds(state, hwnd, capturedBounds))
-    {
-        Wh_Log(L"MESH SHELL TRANSITION: HWND=%p reason=source-bounds-unavailable build=25H2", hwnd);
-        return true;
-    }
-
-    const bool sceneReady = g_eventThreadMessageTarget.load(std::memory_order_acquire) &&
+    // An idle side snap can have a verified owner but no pre-transition rect.
+    // Let the event thread use its last observed bounds, as on 23H2.
+    const bool captured = g_mesh25Ready && ReadMesh25ShellTransitionBounds(state, hwnd, capturedBounds);
+    const DWORD thread = g_eventThreadMessageTarget.load(std::memory_order_acquire);
+    const bool sceneReady = thread &&
         g_dwmSceneThreadId.load(std::memory_order_acquire) &&
         !g_sceneWakeAwaitingNativeTimeline.load(std::memory_order_acquire) &&
         !g_sceneWakeStalled.load(std::memory_order_acquire);
     const bool liveReady = HasPresentedLiveMesh(hwnd);
     const bool canBridge = IsTopLevelWindowForWindowData(
         ReadPointerMember(windowData, g_windowDataTopLevelWindowOffset), windowData);
-    const bool takeOver = sceneReady && (liveReady || canBridge) &&
-        (g_mesh25Ready ? QueueMesh25TransitionBounds(hwnd, capturedBounds, true) :
-         PostThreadMessageW(g_eventThreadMessageTarget.load(std::memory_order_acquire),
-                            WM_WOBBLY_NATIVE_WINDOW_TRANSITION, reinterpret_cast<WPARAM>(hwnd),
-                            NATIVE_TRANSITION_SHELL_CONFIRMED));
+    const bool eligible = !g_mesh25Ready || (g_mesh25TransitionBoundsReady &&
+        (!g_realDragging.load(std::memory_order_relaxed) ||
+         g_realDraggedWindow.load(std::memory_order_relaxed) == hwnd));
+    const bool takeOver = sceneReady && (liveReady || canBridge) && eligible &&
+        !g_unloading.load(std::memory_order_acquire) &&
+        (captured ? QueueMesh25TransitionBounds(hwnd, capturedBounds, true) :
+         PostThreadMessageW(thread, WM_WOBBLY_NATIVE_WINDOW_TRANSITION,
+                            reinterpret_cast<WPARAM>(hwnd), NATIVE_TRANSITION_SHELL_CONFIRMED));
     const auto captureKey = g_coreMaterialTargetKey.load(std::memory_order_acquire);
     const bool bitmapReady = captureKey && hwnd == g_coreMaterialTargetHwnd.load(std::memory_order_acquire) &&
         captureKey == g_coreMaterialReadyKey.load(std::memory_order_acquire);
-    Wh_Log(L"MESH SHELL TRANSITION: HWND=%p source=%s build=%s bitmapReady=%d sourcePending=%d sceneReady=%d", hwnd,
+    Wh_Log(L"MESH SHELL TRANSITION: HWND=%p source=%s build=%s bitmapReady=%d sourcePending=%d sceneReady=%d bounds=%s", hwnd,
            takeOver ? (liveReady ? L"live-mesh" : L"live-window-bridge") : L"native-scene-not-ready",
            g_mesh25Ready ? L"25H2" : L"23H2", bitmapReady,
-           g_nativeMeshSourcePending.load(std::memory_order_acquire), sceneReady);
+           g_nativeMeshSourcePending.load(std::memory_order_acquire), sceneReady, captured ? L"captured" : L"observed");
     // Let PostTransition take its own immediate completion and cleanup path.
     return !takeOver;
 }
@@ -9363,8 +9495,10 @@ static void IdentifyNativeMeshMaterial(NativeMeshState& state)
     if (!g_dwmGetWindowAttribute ||
         FAILED(g_dwmGetWindowAttribute(state.hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &material, sizeof(material))))
         return;
-    // A cached system Acrylic visual may never issue a first backdrop request.
-    if (material == DWMSBT_TRANSIENTWINDOW &&
+    // A cached acrylic can skip the first backdrop callback. Terminal uses
+    // its own material (DWMSBT_NONE) on the desktop-crop builds.
+    if ((material == DWMSBT_TRANSIENTWINDOW ||
+         (state.uses25H2Capture && g_meshDesktopCropOnly && material == DWMSBT_NONE)) &&
         state.materialKey == g_coreMaterialTargetKey.load(std::memory_order_acquire) &&
         state.hwnd == g_coreMaterialTargetHwnd.load(std::memory_order_acquire))
         g_mesh25BackdropSeen.store(true, std::memory_order_release);
