@@ -2,7 +2,7 @@
 // @id              wobbly-windows
 // @name            Wobbly Windows
 // @description     The classic Compiz/KDE Plasma style Wobbly Windows effect for Windows 11!
-// @version         0.405
+// @version         0.406
 // @author          lalimatyus
 // @github          https://github.com/lalimatyus
 // @include         dwm.exe
@@ -531,9 +531,6 @@ NativeMeshRemoveFromParent_t g_nativeMeshRemoveFromParent = nullptr;
 void* g_nativeMeshCollectionRemove = nullptr;
 void* g_nativeMeshCollectionVtable = nullptr;
 void* g_nativeBackdropVisualVtable = nullptr;
-std::atomic_bool g_nativeMeshActive = false;
-std::atomic_bool g_nativeMeshStopRequested = false;
-std::atomic<HWND> g_nativeMeshHwnd = nullptr;
 using NativeCapturedRepresentationCreate_t = long(__cdecl*)(unsigned, const void*, void*, unsigned, int, void**);
 using NativeCapturedRepresentationMethod_t = long(__cdecl*)(void*);
 using NativeVisualSetOpacity_t = void(__cdecl*)(void*, double);
@@ -566,7 +563,6 @@ void* g_nativeCapturedRepresentationVtable = nullptr;
 void* g_nativeCaptureListenerVtable = nullptr;
 void* g_nativeCaptureCriticalSection = nullptr;
 bool g_nativeCapturedSourceReady = false;
-std::atomic_bool g_nativeMeshSourcePending = false;
 struct NativeMeshState
 {
     void* root = nullptr;
@@ -600,7 +596,6 @@ struct NativeMeshState
     ULONGLONG recoveryStarted = 0;
     bool geometrySubmitted = false;
 };
-NativeMeshState g_nativeMeshState; // DWM scene thread only.
 NativeMeshCreateMesh_t g_nativeMeshCreateMesh = nullptr;
 NativeMeshUpdateMesh_t g_nativeMeshUpdateMesh = nullptr;
 NativeMeshCreateMesh_t g_nativeMeshCreateGroup = nullptr;
@@ -610,8 +605,55 @@ NativeMeshGetVisual_t g_nativeMeshGetVisualParent = nullptr;
 NativeMeshGetVisual_t g_nativeMeshGetVisualProxy = nullptr;
 void* g_nativeMeshImageVtableSymbol = nullptr;
 std::atomic<void*> g_nativeMeshImageVtable = nullptr;
-HWND g_nativeMeshLastAttemptHwnd = nullptr; // DWM scene thread only.
-ULONGLONG g_nativeMeshRetryAt = 0;
+static constexpr int MAX_ANIMATION_SLOTS = 6;
+struct NativeMeshLane
+{
+    std::atomic_bool active = false;
+    std::atomic_bool stopRequested = false;
+    std::atomic<HWND> hwnd = nullptr;
+    std::atomic_bool sourcePending = false;
+    NativeMeshState state; // DWM scene thread only.
+    HWND lastAttemptHwnd = nullptr; // DWM scene thread only.
+    ULONGLONG retryAt = 0;
+};
+
+static NativeMeshLane g_meshLanes[MAX_ANIMATION_SLOTS];
+static thread_local unsigned g_meshLaneIndex = 0;
+
+// Render callbacks can nest, including draws for another window.
+struct MeshLaneScope
+{
+    const unsigned previous = g_meshLaneIndex;
+    explicit MeshLaneScope(unsigned index) { g_meshLaneIndex = index; }
+    ~MeshLaneScope() { g_meshLaneIndex = previous; }
+    MeshLaneScope(const MeshLaneScope&) = delete;
+    MeshLaneScope& operator=(const MeshLaneScope&) = delete;
+};
+
+static NativeMeshLane& CurrentMeshLane() { return g_meshLanes[g_meshLaneIndex]; }
+
+static bool AnyNativeMeshActive(bool pendingOnly = false)
+{
+    for (auto& lane : g_meshLanes)
+        if (lane.active.load(std::memory_order_acquire) &&
+            (!pendingOnly || lane.stopRequested.load(std::memory_order_acquire) ||
+             lane.sourcePending.load(std::memory_order_acquire))) return true;
+    return false;
+}
+
+static void StopNativeMeshes()
+{
+    for (auto& lane : g_meshLanes)
+        lane.stopRequested.store(true, std::memory_order_release);
+}
+
+static bool MeshWindowInOtherLane(HWND hwnd)
+{
+    for (auto& lane : g_meshLanes)
+        if (&lane != &CurrentMeshLane() && lane.hwnd.load(std::memory_order_acquire) == hwnd)
+            return true;
+    return false;
+}
 
 using CBaseObjectRelease_t = unsigned long(__cdecl*)(void* pThis);
 CBaseObjectRelease_t g_cBaseObjectRelease = nullptr;
@@ -851,7 +893,6 @@ static void* GetTransitionVisualProxy(void* topLevelWindow3D)
     return IsVisualProxyPointerValid(proxy) ? proxy : nullptr;
 }
 
-static constexpr int MAX_ANIMATION_SLOTS = 6;
 static constexpr ULONGLONG DWM_SCENE_WAKE_FRESHNESS_MS = 250;
 static constexpr ULONGLONG DWM_SCENE_OWNER_STALE_MS = 1000;
 static constexpr ULONGLONG DWM_SCENE_STALL_TIMEOUT_MS = 3000;
@@ -4118,7 +4159,8 @@ struct MeshMaterialCaptureTrace
             LARGE_INTEGER value{};
             return QueryPerformanceFrequency(&value) ? static_cast<double>(value.QuadPart) : 0.0;
         }();
-        thread_local MeshMaterialTraceTotals totals;
+        thread_local MeshMaterialTraceTotals bySlot[MAX_ANIMATION_SLOTS];
+        auto& totals = bySlot[g_meshLaneIndex];
         if (totals.hwnd != hwnd || totals.modern != modern)
         {
             totals.Flush(); totals = {}; totals.hwnd = hwnd; totals.modern = modern;
@@ -4192,10 +4234,6 @@ std::atomic_bool g_coreMaterialBridgeReady = false, g_coreBackdropBridgeReady = 
 std::atomic_bool g_coreBackdropBridgeLogged = false, g_coreBackdropReuseLogged = false;
 std::atomic<ULONGLONG> g_coreBackdropFallbackLogAt = 0;
 SRWLOCK g_coreMaterialTargetLock = SRWLOCK_INIT;
-std::atomic<std::uint64_t> g_coreMaterialTargetKey = 0, g_coreMaterialReadyKey = 0;
-std::atomic<ULONGLONG> g_coreMaterialTargetEpoch = 0;
-std::atomic<HWND> g_coreMaterialTargetHwnd = nullptr;
-std::atomic<void*> g_coreMaterialSourceRoot = nullptr, g_coreMaterialSourceImage = nullptr, g_coreMaterialSourceTree = nullptr;
 
 // Exact CPU submissions identify our mesh across the modern renderer's namespace.
 struct Mesh25GeometryProof
@@ -4208,9 +4246,6 @@ struct Mesh25GeometryProof
     float positions[529 * 3] = {};
     float texture[529 * 2] = {};
 };
-Mesh25GeometryProof g_mesh25GeometryProofs[8];
-unsigned g_mesh25GeometryProofCount = 0, g_mesh25GeometryProofNext = 0;
-ULONGLONG g_mesh25CaptureSerial = 1;
 
 // Per-source readiness metadata, protected by g_coreMaterialTargetLock.
 struct Mesh25SourceObservation
@@ -4235,23 +4270,71 @@ struct Mesh25SourceObservation
     void* rawImageVtable = nullptr;
     void* rawSourceVtable = nullptr;
 };
-Mesh25SourceObservation g_mesh25SourceObservation;
-std::atomic_bool g_mesh25ClientReady = false;
-std::atomic<unsigned> g_mesh25ClientChannelId = 0;
-std::atomic<ULONGLONG> g_mesh25PeerNextAttempt = 0;
-IUnknown* g_mesh25ServerImage = nullptr;
-IUnknown* g_mesh25ServerSource = nullptr;
-IUnknown* g_mesh25ServerGeometry = nullptr;
-std::atomic_bool g_mesh25BackdropRenderReady = false, g_mesh25BackdropSeen = false;
-std::atomic<std::uint64_t> g_meshTransientKey = 0;
+std::atomic_bool g_mesh25BackdropRenderReady = false;
+
+struct MeshMaterialState
+{
+    std::atomic<std::uint64_t> targetKey = 0, readyKey = 0;
+    std::atomic<ULONGLONG> targetEpoch = 0;
+    std::atomic<HWND> targetHwnd = nullptr;
+    std::atomic<void*> sourceRoot = nullptr, sourceImage = nullptr, sourceTree = nullptr;
+    Mesh25GeometryProof geometryProofs[8];
+    unsigned geometryProofCount = 0, geometryProofNext = 0;
+    ULONGLONG captureSerial = 1;
+    Mesh25SourceObservation sourceObservation;
+    std::atomic_bool clientReady = false;
+    std::atomic<unsigned> clientChannelId = 0;
+    std::atomic<ULONGLONG> peerNextAttempt = 0;
+    IUnknown* serverImage = nullptr;
+    IUnknown* serverSource = nullptr;
+    IUnknown* serverGeometry = nullptr;
+    std::atomic_bool backdropSeen = false;
+    std::atomic<std::uint64_t> transientKey = 0;
+    std::atomic<ULONGLONG> materialLoggedEpoch = 0;
+    std::atomic<ULONGLONG> materialLogAt = 0;
+};
+
+static MeshMaterialState g_meshMaterials[MAX_ANIMATION_SLOTS];
+static MeshMaterialState& CurrentMeshMaterial() { return g_meshMaterials[g_meshLaneIndex]; }
+static std::atomic_uint g_meshMaterialMask = 0;
+static ULONGLONG g_meshEpoch = 0; // Incremented under the exclusive material lock.
+
+template<typename T>
+static unsigned FindMeshLane(std::atomic<T> MeshMaterialState::*field, T value)
+{
+    if (!value) return MAX_ANIMATION_SLOTS;
+    const unsigned mask = g_meshMaterialMask.load(std::memory_order_acquire);
+    for (unsigned i = 0; i < MAX_ANIMATION_SLOTS; ++i)
+        if ((mask & (1u << i)) && (g_meshMaterials[i].*field).load(std::memory_order_acquire) == value)
+            return i;
+    return MAX_ANIMATION_SLOTS;
+}
+
+static unsigned MeshLaneForUpdate(const void* command, size_t sourceOffset)
+{
+    if (!g_meshMaterialMask.load(std::memory_order_acquire) ||
+        !IsReadableMemory(command, sourceOffset + sizeof(unsigned))) return MAX_ANIMATION_SLOTS;
+    unsigned image = 0, source = 0;
+    std::memcpy(&image, static_cast<const BYTE*>(command) + 4, sizeof(image));
+    std::memcpy(&source, static_cast<const BYTE*>(command) + sourceOffset, sizeof(source));
+    return FindMeshLane(&MeshMaterialState::targetKey, (std::uint64_t{source} << 32) | image);
+}
+
+static bool ImageInOtherLaneLocked(void* image)
+{
+    for (auto& material : g_meshMaterials)
+        if (&material != &CurrentMeshMaterial() &&
+            material.sourceImage.load(std::memory_order_relaxed) == image) return true;
+    return false;
+}
 void* g_mesh25BackdropTagName = nullptr;
 
 static void LogMesh25CaptureObservation(HWND hwnd, std::uint64_t key)
 {
     AcquireSRWLockShared(&g_coreMaterialTargetLock);
-    const auto sample = g_mesh25SourceObservation;
-    const bool current = key && key == g_coreMaterialTargetKey.load(std::memory_order_relaxed);
-    const bool bound = g_coreMaterialSourceImage.load(std::memory_order_relaxed) != nullptr;
+    const auto sample = CurrentMeshMaterial().sourceObservation;
+    const bool current = key && key == CurrentMeshMaterial().targetKey.load(std::memory_order_relaxed);
+    const bool bound = CurrentMeshMaterial().sourceImage.load(std::memory_order_relaxed) != nullptr;
     ReleaseSRWLockShared(&g_coreMaterialTargetLock);
     if (!current) return;
     Wh_Log(L"MESH 25H2 CAPTURE WAIT: HWND=%p query=0x%08X imageBound=%d "
@@ -4294,29 +4377,31 @@ static unsigned int NativeProxyResourceId(void* proxy)
 
 static void ClearCoreMaterialTarget()
 {
+    auto& materialState = CurrentMeshMaterial();
     AcquireSRWLockExclusive(&g_coreMaterialTargetLock);
-    g_coreMaterialTargetKey.store(0, std::memory_order_release);
-    ++g_mesh25CaptureSerial;
-    g_mesh25GeometryProofCount = g_mesh25GeometryProofNext = 0;
-    g_mesh25SourceObservation = {};
-    g_mesh25BackdropSeen.store(false, std::memory_order_relaxed);
-    g_meshTransientKey.store(0, std::memory_order_relaxed);
-    IUnknown* retiredGeometry = std::exchange(g_mesh25ServerGeometry, nullptr);
-    g_mesh25ClientReady.store(false, std::memory_order_release);
-    g_mesh25ClientChannelId.store(0, std::memory_order_relaxed);
-    g_mesh25PeerNextAttempt.store(0, std::memory_order_relaxed);
-    IUnknown* retiredImage = std::exchange(g_mesh25ServerImage, nullptr);
-    IUnknown* retiredSource = std::exchange(g_mesh25ServerSource, nullptr);
-    g_coreMaterialReadyKey.store(0, std::memory_order_release);
-    g_coreMaterialSourceRoot.store(nullptr, std::memory_order_release);
-    g_coreMaterialSourceImage.store(nullptr, std::memory_order_release);
-    g_coreMaterialSourceTree.store(nullptr, std::memory_order_release);
-    g_coreMaterialTargetHwnd.store(nullptr, std::memory_order_release);
+    g_meshMaterialMask.fetch_and(~(1u << g_meshLaneIndex), std::memory_order_release);
+    materialState.targetKey.store(0, std::memory_order_release);
+    ++materialState.captureSerial;
+    materialState.geometryProofCount = materialState.geometryProofNext = 0;
+    materialState.sourceObservation = {};
+    materialState.backdropSeen.store(false, std::memory_order_relaxed);
+    materialState.transientKey.store(0, std::memory_order_relaxed);
+    IUnknown* retiredGeometry = std::exchange(materialState.serverGeometry, nullptr);
+    materialState.clientReady.store(false, std::memory_order_release);
+    materialState.clientChannelId.store(0, std::memory_order_relaxed);
+    materialState.peerNextAttempt.store(0, std::memory_order_relaxed);
+    IUnknown* retiredImage = std::exchange(materialState.serverImage, nullptr);
+    IUnknown* retiredSource = std::exchange(materialState.serverSource, nullptr);
+    materialState.readyKey.store(0, std::memory_order_release);
+    materialState.sourceRoot.store(nullptr, std::memory_order_release);
+    materialState.sourceImage.store(nullptr, std::memory_order_release);
+    materialState.sourceTree.store(nullptr, std::memory_order_release);
+    materialState.targetHwnd.store(nullptr, std::memory_order_release);
     g_coreBackdropBridgeLogged.store(false, std::memory_order_relaxed);
     g_coreBackdropReuseLogged.store(false, std::memory_order_relaxed);
     g_coreBackdropFallbackLogAt.store(0, std::memory_order_relaxed);
     g_coreBackdropCoordinatesLogAt.store(0, std::memory_order_relaxed);
-    g_coreMaterialTargetEpoch.fetch_add(1, std::memory_order_release);
+    materialState.targetEpoch.store(++g_meshEpoch, std::memory_order_release);
     ReleaseSRWLockExclusive(&g_coreMaterialTargetLock);
     if (retiredGeometry) retiredGeometry->Release();
     if (retiredImage) retiredImage->Release();
@@ -4330,22 +4415,32 @@ static void SetCoreMaterialTarget(void* image, void* sourceProxy, HWND hwnd, boo
     if (!g_coreMaterialBridgeReady.load(std::memory_order_acquire) && !observeOnly) return;
     const unsigned imageId = NativeProxyResourceId(image), sourceId = NativeProxyResourceId(sourceProxy);
     if (!imageId || !sourceId) return;
-    AcquireSRWLockExclusive(&g_coreMaterialTargetLock);
-    g_coreMaterialTargetHwnd.store(hwnd, std::memory_order_relaxed);
     const auto key = (std::uint64_t{sourceId} << 32) | imageId;
-    g_meshTransientKey.store(cachedTreatment ? key : 0, std::memory_order_relaxed);
-    g_mesh25BackdropSeen.store(refreshOnDraw, std::memory_order_relaxed);
-    g_coreMaterialTargetKey.store(key, std::memory_order_release);
+    AcquireSRWLockExclusive(&g_coreMaterialTargetLock);
+    if (FindMeshLane(&MeshMaterialState::targetKey, key) != MAX_ANIMATION_SLOTS)
+    {
+        ReleaseSRWLockExclusive(&g_coreMaterialTargetLock);
+        return;
+    }
+    CurrentMeshMaterial().targetHwnd.store(hwnd, std::memory_order_relaxed);
+    CurrentMeshMaterial().transientKey.store(cachedTreatment ? key : 0, std::memory_order_relaxed);
+    CurrentMeshMaterial().backdropSeen.store(refreshOnDraw, std::memory_order_relaxed);
+    CurrentMeshMaterial().targetKey.store(key, std::memory_order_release);
+    g_meshMaterialMask.fetch_or(1u << g_meshLaneIndex, std::memory_order_release);
     ReleaseSRWLockExclusive(&g_coreMaterialTargetLock);
 }
 
 static long __cdecl CoreImageUpdateHook(void* image, void* table, const void* command)
 {
-    const auto epoch = g_coreMaterialTargetEpoch.load(std::memory_order_acquire);
+    const unsigned index = MeshLaneForUpdate(command, 0x30);
+    if (index == MAX_ANIMATION_SLOTS) return g_coreImageUpdateOriginal(image, table, command);
+    MeshLaneScope lane(index);
+    auto& materialState = CurrentMeshMaterial();
+    const auto epoch = materialState.targetEpoch.load(std::memory_order_acquire);
     const long result = g_coreImageUpdateOriginal(image, table, command);
     if (result < 0 || !g_coreMaterialBridgeReady.load(std::memory_order_acquire) ||
         g_unloading.load(std::memory_order_acquire)) return result;
-    const auto key = g_coreMaterialTargetKey.load(std::memory_order_acquire);
+    const auto key = materialState.targetKey.load(std::memory_order_acquire);
     if (!key || !IsReadableMemory(command, 0x34) ||
         ReadPointerMember(image, 0) != g_coreCachedImageVtable) return result;
     unsigned imageId = 0, rootId = 0;
@@ -4355,18 +4450,18 @@ static long __cdecl CoreImageUpdateHook(void* image, void* table, const void* co
     // ProcessUpdate receives primary CImageSource, not IBitmapRealization (+48).
     void* root = ReadPointerMember(image, 0x90);
     AcquireSRWLockExclusive(&g_coreMaterialTargetLock);
-    if (root && key == g_coreMaterialTargetKey.load(std::memory_order_relaxed) &&
-        epoch == g_coreMaterialTargetEpoch.load(std::memory_order_relaxed))
+    if (!ImageInOtherLaneLocked(image) && root && key == materialState.targetKey.load(std::memory_order_relaxed) &&
+        epoch == materialState.targetEpoch.load(std::memory_order_relaxed))
     {
-        if (root != g_coreMaterialSourceRoot.load(std::memory_order_relaxed) ||
-            image != g_coreMaterialSourceImage.load(std::memory_order_relaxed))
+        if (root != materialState.sourceRoot.load(std::memory_order_relaxed) ||
+            image != materialState.sourceImage.load(std::memory_order_relaxed))
         {
-            g_coreMaterialReadyKey.store(0, std::memory_order_release);
-            g_coreMaterialTargetEpoch.fetch_add(1, std::memory_order_release);
+            materialState.readyKey.store(0, std::memory_order_release);
+            materialState.targetEpoch.store(++g_meshEpoch, std::memory_order_release);
         }
-        g_coreMaterialSourceRoot.store(root, std::memory_order_release);
-        g_coreMaterialSourceImage.store(image, std::memory_order_release);
-        g_coreMaterialSourceTree.store(ReadPointerMember(image, 0xB8), std::memory_order_release);
+        materialState.sourceRoot.store(root, std::memory_order_release);
+        materialState.sourceImage.store(image, std::memory_order_release);
+        materialState.sourceTree.store(ReadPointerMember(image, 0xB8), std::memory_order_release);
     }
     ReleaseSRWLockExclusive(&g_coreMaterialTargetLock);
     return result;
@@ -4561,8 +4656,8 @@ static CoreMaterialObservation* CurrentCoreMaterialObservation()
     return observation && !g_unloading.load(std::memory_order_acquire) &&
         g_coreMaterialBridgeReady.load(std::memory_order_acquire) &&
         g_coreMaterialCurrentImage &&
-        g_coreMaterialCurrentImage == g_coreMaterialSourceImage.load(std::memory_order_acquire) &&
-        observation->bridgeEpoch == g_coreMaterialTargetEpoch.load(std::memory_order_acquire)
+        g_coreMaterialCurrentImage == CurrentMeshMaterial().sourceImage.load(std::memory_order_acquire) &&
+        observation->bridgeEpoch == CurrentMeshMaterial().targetEpoch.load(std::memory_order_acquire)
         ? observation : nullptr;
 }
 
@@ -4705,9 +4800,9 @@ static bool CoreOwnedProbeCurrent(const CoreMaterialObservation& observation)
     return g_coreOwnedBackdropProbeReady.load(std::memory_order_acquire) &&
         g_coreOwnedRenderBudget && g_coreOwnedRenderBudget->epoch == observation.bridgeEpoch &&
         !g_unloading.load(std::memory_order_acquire) &&
-        observation.bridgeEpoch == g_coreMaterialTargetEpoch.load(std::memory_order_acquire) &&
+        observation.bridgeEpoch == CurrentMeshMaterial().targetEpoch.load(std::memory_order_acquire) &&
         g_coreMaterialCurrentImage &&
-        g_coreMaterialCurrentImage == g_coreMaterialSourceImage.load(std::memory_order_acquire);
+        g_coreMaterialCurrentImage == CurrentMeshMaterial().sourceImage.load(std::memory_order_acquire);
 }
 
 static bool RunCoreOwnedBackdropProbe(CoreMaterialObservation& observation,
@@ -4848,7 +4943,7 @@ static void* AcquireCoreBackdropMaterialInput(CoreMaterialObservation* observati
     std::uint64_t lastUseAge = 0;
     void* notReadySource = nullptr; // Borrowed only within this callback.
     if (hit.valid && hit.image == image && hit.desktopValid && hit.scene.frameKnown &&
-        hit.root == g_coreMaterialSourceRoot.load(std::memory_order_acquire))
+        hit.root == CurrentMeshMaterial().sourceRoot.load(std::memory_order_acquire))
     {
         reason = L"DesktopUnavailable";
         for (unsigned i = 0; i < hit.alternateCount; ++i)
@@ -4883,7 +4978,7 @@ static void* AcquireCoreBackdropMaterialInput(CoreMaterialObservation* observati
             reason = L"RenderTargetNotReady";
         }
     }
-    if (observation->bridgeEpoch != g_coreMaterialTargetEpoch.load(std::memory_order_acquire) ||
+    if (observation->bridgeEpoch != CurrentMeshMaterial().targetEpoch.load(std::memory_order_acquire) ||
         g_unloading.load(std::memory_order_acquire))
     {
         selected = notReadySource = nullptr;
@@ -4917,11 +5012,11 @@ static void* AcquireCoreBackdropMaterialInput(CoreMaterialObservation* observati
     if (!g_coreBackdropBridgeLogged.load(std::memory_order_relaxed) &&
         !g_coreBackdropBridgeLogged.exchange(true, std::memory_order_relaxed))
         Wh_Log(L"MESH ACRYLIC ACTIVE: HWND=%p nativeDesktopInput=1",
-               g_coreMaterialTargetHwnd.load(std::memory_order_acquire));
+               CurrentMeshMaterial().targetHwnd.load(std::memory_order_acquire));
     if (lastUseAge > 1 && !g_coreBackdropReuseLogged.load(std::memory_order_relaxed) &&
         !g_coreBackdropReuseLogged.exchange(true, std::memory_order_relaxed))
         Wh_Log(L"MESH ACRYLIC CACHE REUSE: HWND=%p lastUseAge=%llu nativeValid=1",
-               g_coreMaterialTargetHwnd.load(std::memory_order_acquire),
+               CurrentMeshMaterial().targetHwnd.load(std::memory_order_acquire),
                static_cast<unsigned long long>(lastUseAge));
     return result;
 }
@@ -4929,6 +5024,34 @@ static void* AcquireCoreBackdropMaterialInput(CoreMaterialObservation* observati
 // Borrow the current DrawMesh2D arguments, copy only CPU values into its scope.
 // No geometry, texture or render context survives the original draw call.
 constexpr unsigned kCoreMeshSide = 23, kCoreMeshVertices = 529, kCoreMeshIndices = 2904;
+
+static constexpr std::array<unsigned, 6> MeshFirstCell(unsigned index)
+{
+    constexpr unsigned left[] = {0, kCoreMeshSide, 1};
+    constexpr unsigned right[] = {1, kCoreMeshSide, kCoreMeshSide + 1};
+    std::array<unsigned, 6> cell{};
+    for (unsigned i = 0; i < 3; ++i)
+    {
+        cell[i] = left[(i + index % 3) % 3];
+        cell[i + 3] = right[(i + index / 3) % 3];
+    }
+    return cell;
+}
+
+static bool MeshTopologyMatches(const unsigned* indices, unsigned index)
+{
+    unsigned n = 0;
+    for (const auto value : MeshFirstCell(index))
+        if (indices[n++] != value) return false;
+    for (unsigned y = 0; y + 1 < kCoreMeshSide; ++y)
+        for (unsigned x = y == 0 ? 1 : 0; x + 1 < kCoreMeshSide; ++x)
+        {
+            const unsigned a = y * kCoreMeshSide + x, b = a + 1, c = a + kCoreMeshSide, d = c + 1;
+            for (unsigned value : {a, c, b, b, c, d}) if (indices[n++] != value) return false;
+        }
+    return n == kCoreMeshIndices;
+}
+
 struct CoreMeshVertex
 {
     float x, y, z;
@@ -4961,22 +5084,39 @@ static void RefreshMeshMaterialFrame(MeshMarkDirty_t mark, CoreMeshFrame& frame,
                                      void* image, ULONGLONG epoch)
 {
     if (!mark || !frame.ready || !image || frame.image != image || frame.epoch != epoch ||
-        !g_mesh25BackdropSeen.load(std::memory_order_acquire) ||
+        !CurrentMeshMaterial().backdropSeen.load(std::memory_order_acquire) ||
         g_unloading.load(std::memory_order_acquire) ||
-        epoch != g_coreMaterialTargetEpoch.load(std::memory_order_acquire) ||
-        image != g_coreMaterialSourceImage.load(std::memory_order_acquire)) return;
+        epoch != CurrentMeshMaterial().targetEpoch.load(std::memory_order_acquire) ||
+        image != CurrentMeshMaterial().sourceImage.load(std::memory_order_acquire)) return;
 
-    thread_local ULONGLONG previousEpoch = 0;
-    thread_local CoreMeshVertex previous[kCoreMeshVertices]{};
-    if (previousEpoch == epoch && !std::memcmp(previous, frame.vertices, sizeof(previous))) return;
-    previousEpoch = epoch;
-    std::memcpy(previous, frame.vertices, sizeof(previous));
+    struct RefreshCache
+    {
+        SRWLOCK lock = SRWLOCK_INIT;
+        ULONGLONG epoch = 0;
+        DWORD thread = 0;
+        CoreMeshVertex vertices[kCoreMeshVertices]{};
+    };
+    static RefreshCache caches[MAX_ANIMATION_SLOTS];
+    auto& cache = caches[g_meshLaneIndex];
+    const DWORD thread = GetCurrentThreadId();
+    AcquireSRWLockExclusive(&cache.lock);
+    const bool repeat = cache.thread == thread && cache.epoch == epoch &&
+        !std::memcmp(cache.vertices, frame.vertices, sizeof(cache.vertices));
+    if (!repeat)
+    {
+        cache.thread = thread;
+        cache.epoch = epoch;
+        std::memcpy(cache.vertices, frame.vertices, sizeof(cache.vertices));
+    }
+    ReleaseSRWLockExclusive(&cache.lock);
+    if (repeat) return;
     frame.refreshed = true;
     mark(image);
 }
 
 static bool ValidateCoreMeshFrame(CoreMeshFrame& frame, const CoreMeshVertex* vertices,
-                                  unsigned vertexCount, const unsigned* indices, unsigned indexCount)
+                                  unsigned vertexCount, const unsigned* indices, unsigned indexCount,
+                                  unsigned laneIndex = 0)
 {
     if (vertexCount != kCoreMeshVertices || indexCount != kCoreMeshIndices ||
         !IsReadableMemory(vertices, sizeof(frame.vertices)) ||
@@ -4998,13 +5138,7 @@ static bool ValidateCoreMeshFrame(CoreMeshFrame& frame, const CoreMeshVertex* ve
                 v.z != 0 || v.color != 0xFFFFFFFFu || v.u2 != 0 || v.v2 != 0 ||
                 v.u != frame.columns[x] || v.v != frame.rows[y]) return false;
         }
-    unsigned n = 0;
-    for (unsigned y = 0; y < kCoreMeshSide - 1; ++y)
-        for (unsigned x = 0; x < kCoreMeshSide - 1; ++x)
-        {
-            const unsigned a = y * kCoreMeshSide + x, b = a + 1, c = a + kCoreMeshSide, d = c + 1;
-            for (unsigned value : {a, c, b, b, c, d}) if (indices[n++] != value) return false;
-        }
+    if (!MeshTopologyMatches(indices, laneIndex)) return false;
     std::memcpy(frame.vertices, vertices, sizeof(frame.vertices));
     return true;
 }
@@ -5018,14 +5152,16 @@ static long __cdecl CoreMeshDrawHook(void* context, void* geometry, void* image)
         ~RestoreFrame() { g_coreMeshFrame = previous; }
     } restore;
     g_coreMeshFrame = nullptr;
-    const auto epoch = g_coreMaterialTargetEpoch.load(std::memory_order_acquire);
-    const bool selected = g_coreMeshFrameReady.load(std::memory_order_acquire) &&
+    const auto index = FindMeshLane(&MeshMaterialState::sourceImage, image);
+    MeshLaneScope lane(index < MAX_ANIMATION_SLOTS ? index : g_meshLaneIndex);
+    const auto epoch = CurrentMeshMaterial().targetEpoch.load(std::memory_order_acquire);
+    const bool selected = index < MAX_ANIMATION_SLOTS && g_coreMeshFrameReady.load(std::memory_order_acquire) &&
         g_coreBackdropRenderReady.load(std::memory_order_acquire) &&
         g_coreBackdropEnabled.load(std::memory_order_acquire) &&
         g_coreBackdropInputReady.load(std::memory_order_acquire) &&
         !g_unloading.load(std::memory_order_acquire) &&
-        image == g_coreMaterialSourceImage.load(std::memory_order_acquire) &&
-        g_coreMaterialTargetKey.load(std::memory_order_acquire) &&
+        image == CurrentMeshMaterial().sourceImage.load(std::memory_order_acquire) &&
+        CurrentMeshMaterial().targetKey.load(std::memory_order_acquire) &&
         ReadPointerMember(image, 0) == g_coreCachedImageVtable &&
         ReadPointerMember(geometry, 0) == g_coreMeshGroupVtable;
     if (!selected) return g_coreMeshDrawOriginal(context, geometry, image);
@@ -5040,8 +5176,8 @@ static long __cdecl CoreMeshDrawHook(void* context, void* geometry, void* image)
     // the returned arrays; only our validated numeric copy is retained here.
     const long result = g_coreMeshDataFunction(geometry, &vertices, &vertexCount, &indices, &indexCount);
     frame.stage = result < 0 ? L"NativeData" : L"Geometry";
-    if (result >= 0 && frame.epoch == g_coreMaterialTargetEpoch.load(std::memory_order_acquire) &&
-        image == g_coreMaterialSourceImage.load(std::memory_order_acquire) &&
+    if (result >= 0 && frame.epoch == CurrentMeshMaterial().targetEpoch.load(std::memory_order_acquire) &&
+        image == CurrentMeshMaterial().sourceImage.load(std::memory_order_acquire) &&
         !g_unloading.load(std::memory_order_acquire))
     {
         frame.ready = ValidateCoreMeshFrame(frame, vertices, vertexCount, indices, indexCount);
@@ -5117,8 +5253,8 @@ static long __cdecl CoreRenderSubgraphsHook(void* graph, void* context,
         if (!previousObservation && context && !g_coreBackdropBridgeInCall &&
             g_coreMaterialRealizeDepth == 1 && g_coreMeshFrame && g_coreMeshFrame->ready &&
             g_coreMeshFrame->image == g_coreMaterialCurrentImage &&
-            g_coreMaterialCurrentImage == g_coreMaterialSourceImage.load(std::memory_order_acquire) &&
-            g_coreMeshFrame->epoch == g_coreMaterialTargetEpoch.load(std::memory_order_acquire) &&
+            g_coreMaterialCurrentImage == CurrentMeshMaterial().sourceImage.load(std::memory_order_acquire) &&
+            g_coreMeshFrame->epoch == CurrentMeshMaterial().targetEpoch.load(std::memory_order_acquire) &&
             !g_unloading.load(std::memory_order_acquire))
         {
             standalone.bridgeEpoch = g_coreMeshFrame->epoch;
@@ -6044,7 +6180,7 @@ static bool TryCoreMeshBackdropInput(CoreMaterialObservation& observation,
                                     void* output, void*& result)
 {
     if (!hit.valid || hit.image != image ||
-        hit.root != g_coreMaterialSourceRoot.load(std::memory_order_acquire)) return false;
+        hit.root != CurrentMeshMaterial().sourceRoot.load(std::memory_order_acquire)) return false;
     CoreBackdropRequest direct;
     struct RestoreRequest
     {
@@ -6105,13 +6241,13 @@ static void* __cdecl CoreBackdropEffectInputHook(void* image, void* output)
         !g_coreMaterialBridgeReady.load(std::memory_order_acquire) ||
         g_unloading.load(std::memory_order_acquire) || !output || !observation ||
         g_coreBackdropBridgeInCall || !g_coreMaterialCurrentImage ||
-        g_coreMaterialCurrentImage != g_coreMaterialSourceImage.load(std::memory_order_acquire) ||
-        observation->bridgeEpoch != g_coreMaterialTargetEpoch.load(std::memory_order_acquire))
+        g_coreMaterialCurrentImage != CurrentMeshMaterial().sourceImage.load(std::memory_order_acquire) ||
+        observation->bridgeEpoch != CurrentMeshMaterial().targetEpoch.load(std::memory_order_acquire))
         return g_coreBackdropEffectInputOriginal(image, output);
     if (!g_coreBackdropRequest)
     {
-        const auto key = g_meshTransientKey.load(std::memory_order_acquire);
-        if (key && key == g_coreMaterialTargetKey.load(std::memory_order_acquire))
+        const auto key = CurrentMeshMaterial().transientKey.load(std::memory_order_acquire);
+        if (key && key == CurrentMeshMaterial().targetKey.load(std::memory_order_acquire))
             return g_coreBackdropEffectInputOriginal(image, output);
     }
 
@@ -6119,8 +6255,8 @@ static void* __cdecl CoreBackdropEffectInputHook(void* image, void* output)
     if (trace) { ++trace->callbacks; trace->fallback = L"NativeInput"; }
     const auto hit = observation->bridgeContext
         ? ReadCoreBackdropSnapshot(observation->bridgeContext) : CoreBackdropSnapshot{};
-    if (hit.valid && hit.image == image && hit.root == g_coreMaterialSourceRoot.load(std::memory_order_acquire))
-        g_mesh25BackdropSeen.store(true, std::memory_order_release);
+    if (hit.valid && hit.image == image && hit.root == CurrentMeshMaterial().sourceRoot.load(std::memory_order_acquire))
+        CurrentMeshMaterial().backdropSeen.store(true, std::memory_order_release);
     void* foregroundResult = nullptr;
     if (TryCoreMeshBackdropInput(*observation, hit, image, output, foregroundResult))
         return foregroundResult;
@@ -6162,17 +6298,17 @@ static long __cdecl CoreDrawVisualTreeHook(void* context, const void* tree, cons
     auto* parent = CurrentCoreMaterialObservation();
     bool observe = tree && g_coreMaterialBridgeReady.load(std::memory_order_acquire) &&
         !g_unloading.load(std::memory_order_acquire) && g_coreMaterialCurrentImage &&
-        g_coreMaterialCurrentImage == g_coreMaterialSourceImage.load(std::memory_order_acquire) &&
-        (tree == g_coreMaterialSourceTree.load(std::memory_order_acquire) || parent);
+        g_coreMaterialCurrentImage == CurrentMeshMaterial().sourceImage.load(std::memory_order_acquire) &&
+        (tree == CurrentMeshMaterial().sourceTree.load(std::memory_order_acquire) || parent);
     ULONGLONG epoch = 0;
     if (observe)
     {
         AcquireSRWLockShared(&g_coreMaterialTargetLock);
-        observe = g_coreMaterialTargetKey.load(std::memory_order_relaxed) &&
-                  g_coreMaterialCurrentImage == g_coreMaterialSourceImage.load(std::memory_order_relaxed) &&
-                  (tree == g_coreMaterialSourceTree.load(std::memory_order_relaxed) ||
-                   (parent && parent->bridgeEpoch == g_coreMaterialTargetEpoch.load(std::memory_order_relaxed)));
-        epoch = g_coreMaterialTargetEpoch.load(std::memory_order_relaxed);
+        observe = CurrentMeshMaterial().targetKey.load(std::memory_order_relaxed) &&
+                  g_coreMaterialCurrentImage == CurrentMeshMaterial().sourceImage.load(std::memory_order_relaxed) &&
+                  (tree == CurrentMeshMaterial().sourceTree.load(std::memory_order_relaxed) ||
+                   (parent && parent->bridgeEpoch == CurrentMeshMaterial().targetEpoch.load(std::memory_order_relaxed)));
+        epoch = CurrentMeshMaterial().targetEpoch.load(std::memory_order_relaxed);
         ReleaseSRWLockShared(&g_coreMaterialTargetLock);
     }
     if (!observe)
@@ -6194,7 +6330,7 @@ static long __cdecl CoreDrawVisualTreeHook(void* context, const void* tree, cons
     g_coreMaterialObservation = &observation;
     const long result = g_coreDrawVisualTreeOriginal(context, tree, bounds, occlusion, clearMode, drawFlag, root);
     g_coreMaterialObservation = previous;
-    if (observation.fallbacks && epoch == g_coreMaterialTargetEpoch.load(std::memory_order_acquire) &&
+    if (observation.fallbacks && epoch == CurrentMeshMaterial().targetEpoch.load(std::memory_order_acquire) &&
         !g_unloading.load(std::memory_order_acquire))
     {
         const auto now = GetTickCount64();
@@ -6202,7 +6338,7 @@ static long __cdecl CoreDrawVisualTreeHook(void* context, const void* tree, cons
         if ((!last || now - last >= 1000) &&
             g_coreBackdropFallbackLogAt.compare_exchange_strong(last, now, std::memory_order_relaxed))
             Wh_Log(L"MESH ACRYLIC FALLBACK: HWND=%p reason=%s calls=%u",
-                   g_coreMaterialTargetHwnd.load(std::memory_order_acquire),
+                   CurrentMeshMaterial().targetHwnd.load(std::memory_order_acquire),
                    observation.fallbackReason, observation.fallbacks);
     }
     return result;
@@ -6210,22 +6346,24 @@ static long __cdecl CoreDrawVisualTreeHook(void* context, const void* tree, cons
 
 static long __cdecl CoreImageRealizeHook(void* image, const void* targetInfo, void** bitmap)
 {
-    bool observe = g_coreMaterialBridgeReady.load(std::memory_order_acquire) &&
+    const auto index = FindMeshLane(&MeshMaterialState::sourceImage, image);
+    MeshLaneScope lane(index < MAX_ANIMATION_SLOTS ? index : g_meshLaneIndex);
+    bool observe = index < MAX_ANIMATION_SLOTS && g_coreMaterialBridgeReady.load(std::memory_order_acquire) &&
         !g_unloading.load(std::memory_order_acquire) &&
-        image == g_coreMaterialSourceImage.load(std::memory_order_acquire);
+        image == CurrentMeshMaterial().sourceImage.load(std::memory_order_acquire);
     ULONGLONG epoch = 0;
     std::uint64_t key = 0;
     if (observe)
     {
         AcquireSRWLockShared(&g_coreMaterialTargetLock);
-        key = g_coreMaterialTargetKey.load(std::memory_order_relaxed);
-        observe = key && image == g_coreMaterialSourceImage.load(std::memory_order_relaxed);
-        epoch = g_coreMaterialTargetEpoch.load(std::memory_order_relaxed);
+        key = CurrentMeshMaterial().targetKey.load(std::memory_order_relaxed);
+        observe = key && image == CurrentMeshMaterial().sourceImage.load(std::memory_order_relaxed);
+        epoch = CurrentMeshMaterial().targetEpoch.load(std::memory_order_relaxed);
         ReleaseSRWLockShared(&g_coreMaterialTargetLock);
     }
     if (!observe && !g_coreMaterialRealizeDepth)
         return g_coreImageRealizeOriginal(image, targetInfo, bitmap);
-    MeshMaterialCaptureTrace trace(observe ? g_coreMaterialTargetHwnd.load(std::memory_order_acquire) : nullptr, epoch, false);
+    MeshMaterialCaptureTrace trace(observe ? CurrentMeshMaterial().targetHwnd.load(std::memory_order_acquire) : nullptr, epoch, false);
     // Nested realizations must expose their own identity to prevent recursion.
     void* previousImage = g_coreMaterialCurrentImage;
     g_coreMaterialCurrentImage = image;
@@ -6246,13 +6384,13 @@ static long __cdecl CoreImageRealizeHook(void* image, const void* targetInfo, vo
     if (observe)
     {
         AcquireSRWLockExclusive(&g_coreMaterialTargetLock);
-        if (epoch == g_coreMaterialTargetEpoch.load(std::memory_order_relaxed) &&
-            key == g_coreMaterialTargetKey.load(std::memory_order_relaxed) &&
-            image == g_coreMaterialSourceImage.load(std::memory_order_relaxed))
+        if (epoch == CurrentMeshMaterial().targetEpoch.load(std::memory_order_relaxed) &&
+            key == CurrentMeshMaterial().targetKey.load(std::memory_order_relaxed) &&
+            image == CurrentMeshMaterial().sourceImage.load(std::memory_order_relaxed))
         {
-            g_coreMaterialSourceTree.store(ReadPointerMember(image, 0xB8), std::memory_order_release);
+            CurrentMeshMaterial().sourceTree.store(ReadPointerMember(image, 0xB8), std::memory_order_release);
             const bool available = result >= 0 && ReadPointerMember(bitmap, 0);
-            const auto previousReady = g_coreMaterialReadyKey.exchange(available ? key : 0,
+            const auto previousReady = CurrentMeshMaterial().readyKey.exchange(available ? key : 0,
                                                                        std::memory_order_acq_rel);
             lostBitmap = !available && previousReady == key;
             gainedBitmap = available && previousReady != key;
@@ -6574,6 +6712,7 @@ struct Mesh25MaterialScope
     std::uint64_t key = 0;
     unsigned attempts = 0;
     uintptr_t firstAttempt = 0;
+    bool firstDirectBound = false;
     ULONGLONG revision = 0;
     unsigned validations = 0;
     bool validatedTree = false;
@@ -6602,30 +6741,28 @@ struct Mesh25MaterialScope
 };
 thread_local Mesh25MaterialScope* g_mesh25MaterialScope = nullptr;
 thread_local bool g_mesh25MaterialInCall = false;
-std::atomic<ULONGLONG> g_mesh25MaterialLoggedEpoch = 0;
-std::atomic<ULONGLONG> g_mesh25MaterialLogAt = 0;
 
 static bool IsMesh25MaterialCurrent(const Mesh25MaterialScope& scope)
 {
     return scope.key && !g_unloading.load(std::memory_order_acquire) &&
-        scope.key == g_coreMaterialTargetKey.load(std::memory_order_acquire) &&
-        scope.epoch == g_coreMaterialTargetEpoch.load(std::memory_order_acquire) &&
-        scope.image == g_coreMaterialSourceImage.load(std::memory_order_acquire);
+        scope.key == CurrentMeshMaterial().targetKey.load(std::memory_order_acquire) &&
+        scope.epoch == CurrentMeshMaterial().targetEpoch.load(std::memory_order_acquire) &&
+        scope.image == CurrentMeshMaterial().sourceImage.load(std::memory_order_acquire);
 }
 
 static void LogMesh25Material(const Mesh25MaterialScope& scope)
 {
     if (!IsMesh25MaterialCurrent(scope)) return;
     const auto now = GetTickCount64();
-    const auto previous = g_mesh25MaterialLogAt.load(std::memory_order_relaxed);
+    const auto previous = CurrentMeshMaterial().materialLogAt.load(std::memory_order_relaxed);
     if (!previous || (now >= previous && now - previous >= 1000) ||
-        scope.epoch != g_mesh25MaterialLoggedEpoch.load(std::memory_order_relaxed))
+        scope.epoch != CurrentMeshMaterial().materialLoggedEpoch.load(std::memory_order_relaxed))
     {
-        g_mesh25MaterialLoggedEpoch.store(scope.epoch, std::memory_order_relaxed);
-        g_mesh25MaterialLogAt.store(now, std::memory_order_relaxed);
+        CurrentMeshMaterial().materialLoggedEpoch.store(scope.epoch, std::memory_order_relaxed);
+        CurrentMeshMaterial().materialLogAt.store(now, std::memory_order_relaxed);
         Wh_Log(L"MESH 25H2 ACRYLIC: HWND=%p bound=%d stage=%s attempts=%u validations=%u "
                L"screenStage=%s frame=%d direct=%d graph=%.1fx%.1f passes=%u pixels=%llu interpolation=%u screenResult=0x%08X capture=%.0fx%.0f captureStage=%s sourcePixels=%llu output=%.0fx%.0f tiles=%u dragging=%d originValid=%d originDelta=(%.1f,%.1f)",
-               g_coreMaterialTargetHwnd.load(std::memory_order_acquire),
+               CurrentMeshMaterial().targetHwnd.load(std::memory_order_acquire),
                scope.bound, scope.stage, scope.attempts, scope.validations, scope.screenStage,
                scope.geometryReady, scope.sawDirect, scope.backdropGraphSize.width, scope.backdropGraphSize.height, scope.backdropPasses,
                static_cast<unsigned long long>(scope.backdropPixels), scope.backdropInterpolation,
@@ -6640,7 +6777,8 @@ static bool BindMesh25CaptureResources(NativeMeshState& state)
 {
     if (!state.materialKey || !g_mesh25QueryResource || state.captureImageResource ||
         state.captureVisualResource) return false;
-    const auto epoch = g_coreMaterialTargetEpoch.load(std::memory_order_acquire);
+    auto& materialState = CurrentMeshMaterial();
+    const auto epoch = materialState.targetEpoch.load(std::memory_order_acquire);
     void* imageChannel = ReadPointerMember(ReadPointerMember(state.image, 0x10), 0x10);
     void* sourceChannel = ReadPointerMember(ReadPointerMember(state.imageSourceProxy, 0x10), 0x10);
     struct Resources
@@ -6670,20 +6808,20 @@ static bool BindMesh25CaptureResources(NativeMeshState& state)
         ReadPointerMember(owned.visual, 0) == g_mesh25ClientRedirectVtable;
     bool bound = false;
     AcquireSRWLockExclusive(&g_coreMaterialTargetLock);
-    if (state.materialKey == g_coreMaterialTargetKey.load(std::memory_order_relaxed) &&
-        epoch == g_coreMaterialTargetEpoch.load(std::memory_order_relaxed) &&
+    if (state.materialKey == materialState.targetKey.load(std::memory_order_relaxed) &&
+        epoch == materialState.targetEpoch.load(std::memory_order_relaxed) &&
         !g_unloading.load(std::memory_order_acquire))
     {
-        g_mesh25SourceObservation.queryResult = status >= 0 && !typed ? E_NOINTERFACE : status;
-        g_mesh25SourceObservation.channelId = channelId;
-        g_mesh25SourceObservation.clientImageId = typed ? ReadMesh25Unsigned(owned.image, 0xC) : 0;
+        materialState.sourceObservation.queryResult = status >= 0 && !typed ? E_NOINTERFACE : status;
+        materialState.sourceObservation.channelId = channelId;
+        materialState.sourceObservation.clientImageId = typed ? ReadMesh25Unsigned(owned.image, 0xC) : 0;
         if (typed)
         {
             state.captureImageResource = owned.image;
             state.captureVisualResource = owned.visual;
             owned.image = owned.visual = nullptr;
-            g_mesh25ClientChannelId.store(channelId, std::memory_order_relaxed);
-            g_mesh25ClientReady.store(true, std::memory_order_release);
+            materialState.clientChannelId.store(channelId, std::memory_order_relaxed);
+            materialState.clientReady.store(true, std::memory_order_release);
             bound = true;
         }
     }
@@ -6696,21 +6834,22 @@ static bool BindMesh25CaptureResources(NativeMeshState& state)
 
 static void TryBindMesh25CapturePeer(void* currentImage)
 {
-    if (!g_mesh25ClientReady.load(std::memory_order_acquire) ||
-        g_coreMaterialSourceImage.load(std::memory_order_acquire) ||
+    auto& materialState = CurrentMeshMaterial();
+    if (!materialState.clientReady.load(std::memory_order_acquire) ||
+        materialState.sourceImage.load(std::memory_order_acquire) ||
         g_unloading.load(std::memory_order_acquire) ||
         ReadPointerMember(currentImage, 0x48) != g_mesh25CachedImageVtable) return;
     AcquireSRWLockShared(&g_coreMaterialTargetLock);
-    const auto epoch = g_coreMaterialTargetEpoch.load(std::memory_order_relaxed);
-    const auto key = g_coreMaterialTargetKey.load(std::memory_order_relaxed);
-    const unsigned channelId = g_mesh25ClientChannelId.load(std::memory_order_relaxed);
-    const bool current = g_mesh25ClientReady.load(std::memory_order_relaxed) &&
-        !g_coreMaterialSourceImage.load(std::memory_order_relaxed);
+    const auto epoch = materialState.targetEpoch.load(std::memory_order_relaxed);
+    const auto key = materialState.targetKey.load(std::memory_order_relaxed);
+    const unsigned channelId = materialState.clientChannelId.load(std::memory_order_relaxed);
+    const bool current = materialState.clientReady.load(std::memory_order_relaxed) &&
+        !materialState.sourceImage.load(std::memory_order_relaxed);
     ReleaseSRWLockShared(&g_coreMaterialTargetLock);
     if (!current || !key) return;
     const auto now = GetTickCount64();
-    auto next = g_mesh25PeerNextAttempt.load(std::memory_order_relaxed);
-    if (now < next || !g_mesh25PeerNextAttempt.compare_exchange_strong(next, now + 16,
+    auto next = materialState.peerNextAttempt.load(std::memory_order_relaxed);
+    if (now < next || !materialState.peerNextAttempt.compare_exchange_strong(next, now + 16,
             std::memory_order_relaxed)) return;
     struct Peer
     {
@@ -6853,14 +6992,14 @@ static void TryBindMesh25CapturePeer(void* currentImage)
     }
     bool bound = false;
     AcquireSRWLockExclusive(&g_coreMaterialTargetLock);
-    if (key == g_coreMaterialTargetKey.load(std::memory_order_relaxed) &&
-        epoch == g_coreMaterialTargetEpoch.load(std::memory_order_relaxed) &&
-        g_mesh25ClientReady.load(std::memory_order_relaxed) &&
-        channelId == g_mesh25ClientChannelId.load(std::memory_order_relaxed) &&
-        !g_coreMaterialSourceImage.load(std::memory_order_relaxed) &&
+    if (key == materialState.targetKey.load(std::memory_order_relaxed) &&
+        epoch == materialState.targetEpoch.load(std::memory_order_relaxed) &&
+        materialState.clientReady.load(std::memory_order_relaxed) &&
+        channelId == materialState.clientChannelId.load(std::memory_order_relaxed) &&
+        (!image || !ImageInOtherLaneLocked(image)) && !materialState.sourceImage.load(std::memory_order_relaxed) &&
         !g_unloading.load(std::memory_order_acquire))
     {
-        auto& sample = g_mesh25SourceObservation;
+        auto& sample = materialState.sourceObservation;
         sample.registryCount = registryCount;
         sample.registryChecked = registryChecked;
         ++sample.peerAttempts;
@@ -6877,13 +7016,13 @@ static void TryBindMesh25CapturePeer(void* currentImage)
         sample.rawSourceVtable = rawSourceVtable;
         if (typed)
         {
-            g_mesh25ServerImage = owned.image;
-            g_mesh25ServerSource = owned.source;
+            materialState.serverImage = owned.image;
+            materialState.serverSource = owned.source;
             owned.image = owned.source = nullptr;
-            g_coreMaterialReadyKey.store(0, std::memory_order_release);
-            g_coreMaterialTargetEpoch.fetch_add(1, std::memory_order_release);
-            g_coreMaterialSourceRoot.store(source, std::memory_order_release);
-            g_coreMaterialSourceImage.store(image, std::memory_order_release);
+            materialState.readyKey.store(0, std::memory_order_release);
+            materialState.targetEpoch.store(++g_meshEpoch, std::memory_order_release);
+            materialState.sourceRoot.store(source, std::memory_order_release);
+            materialState.sourceImage.store(image, std::memory_order_release);
             bound = true;
         }
     }
@@ -6891,20 +7030,32 @@ static void TryBindMesh25CapturePeer(void* currentImage)
     if (bound)
         Wh_Log(L"MESH 25H2 CAPTURE PEER: HWND=%p clientChannel=%u nativeChannel=%u image=%p source=%p "
                L"identity=typed-channel-resource-pair",
-               g_coreMaterialTargetHwnd.load(std::memory_order_acquire), channelId, actualChannelId, image, source);
+               materialState.targetHwnd.load(std::memory_order_acquire), channelId, actualChannelId, image, source);
 }
 
 static long RealizeMesh25BackdropFrame(void*, const void*, void**, Mesh25MaterialScope&);
 
 static long __cdecl Mesh25ImageRealizeHook(void* image, const void* target, void** bitmap)
 {
-    if (!g_mesh25ModernSourceReady) TryBindMesh25CapturePeer(image);
-    const auto epoch = g_coreMaterialTargetEpoch.load(std::memory_order_acquire);
-    const auto key = g_coreMaterialTargetKey.load(std::memory_order_acquire);
-    const bool selected = key && image == g_coreMaterialSourceImage.load(std::memory_order_acquire);
+    if (!g_mesh25ModernSourceReady)
+    {
+        const auto mask = g_meshMaterialMask.load(std::memory_order_acquire);
+        for (unsigned i = 0; i < MAX_ANIMATION_SLOTS; ++i)
+        {
+            if (!(mask & (1u << i)) || g_meshMaterials[i].sourceImage.load(std::memory_order_acquire)) continue;
+            MeshLaneScope candidate(i);
+            TryBindMesh25CapturePeer(image);
+        }
+    }
+    const auto index = FindMeshLane(&MeshMaterialState::sourceImage, image);
+    MeshLaneScope lane(index < MAX_ANIMATION_SLOTS ? index : g_meshLaneIndex);
+    auto& materialState = CurrentMeshMaterial();
+    const auto epoch = materialState.targetEpoch.load(std::memory_order_acquire);
+    const auto key = materialState.targetKey.load(std::memory_order_acquire);
+    const bool selected = index < MAX_ANIMATION_SLOTS && key && image == materialState.sourceImage.load(std::memory_order_acquire);
     const bool observe = selected && ReadPointerMember(image, 0x88) ==
-        g_coreMaterialSourceRoot.load(std::memory_order_acquire);
-    MeshMaterialCaptureTrace trace(observe ? g_coreMaterialTargetHwnd.load(std::memory_order_acquire) : nullptr, epoch, true);
+        materialState.sourceRoot.load(std::memory_order_acquire);
+    MeshMaterialCaptureTrace trace(observe ? materialState.targetHwnd.load(std::memory_order_acquire) : nullptr, epoch, true);
     Mesh25MaterialScope scope;
     scope.image = image;
     scope.target = target;
@@ -6920,40 +7071,39 @@ static long __cdecl Mesh25ImageRealizeHook(void* image, const void* target, void
     trace.frame.sourcePixels = scope.backdropSourcePixels;
     trace.frame.scratchPixels = scope.backdropPixels;
     if (scope.validations) LogMesh25Material(scope);
-    if (!key || g_unloading.load(std::memory_order_acquire) ||
-        (!selected && g_coreMaterialReadyKey.load(std::memory_order_acquire) == key)) return result;
+    if (!selected || g_unloading.load(std::memory_order_acquire)) return result;
     bool changed = false;
     AcquireSRWLockExclusive(&g_coreMaterialTargetLock);
-    if (epoch == g_coreMaterialTargetEpoch.load(std::memory_order_relaxed) &&
-        key == g_coreMaterialTargetKey.load(std::memory_order_relaxed))
+    if (epoch == materialState.targetEpoch.load(std::memory_order_relaxed) &&
+        key == materialState.targetKey.load(std::memory_order_relaxed))
     {
-        ++g_mesh25SourceObservation.realizations;
+        ++materialState.sourceObservation.realizations;
         void* composition = ReadPointerMember(image, 0x18);
-        auto& sample = g_mesh25SourceObservation;
+        auto& sample = materialState.sourceObservation;
         bool knownComposition = false;
         for (unsigned i = 0; i < sample.compositionCount; ++i)
             knownComposition |= sample.compositions[i] == composition;
         if (composition && !knownComposition && sample.compositionCount < ARRAYSIZE(sample.compositions))
             sample.compositions[sample.compositionCount++] = composition;
-        if (selected && image == g_coreMaterialSourceImage.load(std::memory_order_relaxed))
+        if (image == materialState.sourceImage.load(std::memory_order_relaxed))
         {
             if (scope.revision && scope.revision == sample.requested && scope.revision != sample.realized)
             {
                 trace.frame.refreshed = true;
                 sample.realized = scope.revision;
             }
-            ++g_mesh25SourceObservation.selectedRealizations;
-            g_mesh25SourceObservation.sourceRealizations += observe;
+            ++materialState.sourceObservation.selectedRealizations;
+            materialState.sourceObservation.sourceRealizations += observe;
             const auto ready = observe && result >= 0 && ReadPointerMember(bitmap, 0) ? key : 0;
-            changed = g_coreMaterialReadyKey.exchange(ready, std::memory_order_acq_rel) != ready;
+            changed = materialState.readyKey.exchange(ready, std::memory_order_acq_rel) != ready;
         }
     }
     ReleaseSRWLockExclusive(&g_coreMaterialTargetLock);
     if (changed)
     {
         Wh_Log(L"MESH 25H2 CAPTURE READY: HWND=%p ready=%d result=0x%08X bitmap=%d sameRoot=%d",
-               g_coreMaterialTargetHwnd.load(std::memory_order_acquire),
-               g_coreMaterialReadyKey.load(std::memory_order_acquire) == key,
+               materialState.targetHwnd.load(std::memory_order_acquire),
+               materialState.readyKey.load(std::memory_order_acquire) == key,
                static_cast<unsigned>(result), trace.bitmapReady, observe);
         RequestDwmScenePass();
     }
@@ -6962,20 +7112,24 @@ static long __cdecl Mesh25ImageRealizeHook(void* image, const void* target, void
 
 static long __cdecl Mesh25ImageUpdateHook(void* image, void* table, const void* command)
 {
-    const auto epoch = g_coreMaterialTargetEpoch.load(std::memory_order_acquire);
-    const auto key = g_coreMaterialTargetKey.load(std::memory_order_acquire);
-    const bool candidate = key && g_mesh25ClientReady.load(std::memory_order_acquire) &&
+    const unsigned index = MeshLaneForUpdate(command, 0x28);
+    if (index == MAX_ANIMATION_SLOTS) return g_mesh25ImageUpdateOriginal(image, table, command);
+    MeshLaneScope lane(index);
+    auto& materialState = CurrentMeshMaterial();
+    const auto epoch = materialState.targetEpoch.load(std::memory_order_acquire);
+    const auto key = materialState.targetKey.load(std::memory_order_acquire);
+    const bool candidate = key && materialState.clientReady.load(std::memory_order_acquire) &&
         !g_unloading.load(std::memory_order_acquire) &&
         ReadMesh25Unsigned(command, 4) == static_cast<unsigned>(key) &&
         ReadMesh25Unsigned(command, 0x28) == static_cast<unsigned>(key >> 32);
     const long result = g_mesh25ImageUpdateOriginal(image, table, command);
-    if (key && !g_coreMaterialSourceImage.load(std::memory_order_acquire))
+    if (key && !materialState.sourceImage.load(std::memory_order_acquire))
     {
         AcquireSRWLockExclusive(&g_coreMaterialTargetLock);
-        if (key == g_coreMaterialTargetKey.load(std::memory_order_relaxed) &&
-            epoch == g_coreMaterialTargetEpoch.load(std::memory_order_relaxed))
+        if (key == materialState.targetKey.load(std::memory_order_relaxed) &&
+            epoch == materialState.targetEpoch.load(std::memory_order_relaxed))
         {
-            auto& sample = g_mesh25SourceObservation;
+            auto& sample = materialState.sourceObservation;
             ++sample.updates;
             sample.matchingUpdates += candidate;
             sample.lastUpdateImageId = ReadMesh25Unsigned(command, 4);
@@ -6985,9 +7139,9 @@ static long __cdecl Mesh25ImageUpdateHook(void* image, void* table, const void* 
         ReleaseSRWLockExclusive(&g_coreMaterialTargetLock);
     }
     if (g_mesh25ModernSourceReady || !candidate || result < 0 || !table ||
-        g_coreMaterialSourceImage.load(std::memory_order_acquire)) return result;
+        materialState.sourceImage.load(std::memory_order_acquire)) return result;
     void* channel = ReadPointerMember(image, 0x38);
-    const unsigned channelId = g_mesh25ClientChannelId.load(std::memory_order_acquire);
+    const unsigned channelId = materialState.clientChannelId.load(std::memory_order_acquire);
     if (ReadPointerMember(channel, 0) != g_mesh25ChannelContextVtable ||
         ReadMesh25Unsigned(channel, 0x18, ~0U) != channelId ||
         ReadMesh25Unsigned(channel, 0x1C) != GetCurrentProcessId() ||
@@ -7005,19 +7159,19 @@ static long __cdecl Mesh25ImageUpdateHook(void* image, void* table, const void* 
     ownedSource->AddRef();
     bool bound = false;
     AcquireSRWLockExclusive(&g_coreMaterialTargetLock);
-    if (key == g_coreMaterialTargetKey.load(std::memory_order_relaxed) &&
-        epoch == g_coreMaterialTargetEpoch.load(std::memory_order_relaxed) &&
-        g_mesh25ClientReady.load(std::memory_order_relaxed) &&
-        channelId == g_mesh25ClientChannelId.load(std::memory_order_relaxed) &&
-        !g_coreMaterialSourceImage.load(std::memory_order_relaxed) &&
+    if (!ImageInOtherLaneLocked(image) && key == materialState.targetKey.load(std::memory_order_relaxed) &&
+        epoch == materialState.targetEpoch.load(std::memory_order_relaxed) &&
+        materialState.clientReady.load(std::memory_order_relaxed) &&
+        channelId == materialState.clientChannelId.load(std::memory_order_relaxed) &&
+        !materialState.sourceImage.load(std::memory_order_relaxed) &&
         !g_unloading.load(std::memory_order_acquire))
     {
-        g_mesh25ServerImage = ownedImage;
-        g_mesh25ServerSource = ownedSource;
-        g_coreMaterialReadyKey.store(0, std::memory_order_release);
-        g_coreMaterialTargetEpoch.fetch_add(1, std::memory_order_release);
-        g_coreMaterialSourceRoot.store(source, std::memory_order_release);
-        g_coreMaterialSourceImage.store(image, std::memory_order_release);
+        materialState.serverImage = ownedImage;
+        materialState.serverSource = ownedSource;
+        materialState.readyKey.store(0, std::memory_order_release);
+        materialState.targetEpoch.store(++g_meshEpoch, std::memory_order_release);
+        materialState.sourceRoot.store(source, std::memory_order_release);
+        materialState.sourceImage.store(image, std::memory_order_release);
         bound = true;
     }
     ReleaseSRWLockExclusive(&g_coreMaterialTargetLock);
@@ -7029,7 +7183,7 @@ static long __cdecl Mesh25ImageUpdateHook(void* image, void* table, const void* 
     else
         Wh_Log(L"MESH 25H2 CAPTURE PEER: HWND=%p channel=%u image=%p source=%p "
                L"identity=native-update-and-resource-table",
-               g_coreMaterialTargetHwnd.load(std::memory_order_acquire), channelId, image, source);
+               materialState.targetHwnd.load(std::memory_order_acquire), channelId, image, source);
     return result;
 }
 
@@ -7050,7 +7204,8 @@ static unsigned ReadMesh25SpanCount(const void* object, size_t offset, size_t st
 
 static void ObserveMesh25Draw(bool modern, const void* geometry, const void* input)
 {
-    const auto key = g_coreMaterialTargetKey.load(std::memory_order_acquire);
+    auto& materialState = CurrentMeshMaterial();
+    const auto key = materialState.targetKey.load(std::memory_order_acquire);
     if (!key || g_unloading.load(std::memory_order_acquire)) return;
     unsigned vertices = 0, coordinates = 0, indices = 0;
     if (modern && ReadPointerMember(geometry, 0) == g_mesh25ModernGeometryVtable)
@@ -7064,14 +7219,14 @@ static void ObserveMesh25Draw(bool modern, const void* geometry, const void* inp
     bool log = false;
     HWND hwnd = nullptr;
     AcquireSRWLockExclusive(&g_coreMaterialTargetLock);
-    if (key == g_coreMaterialTargetKey.load(std::memory_order_relaxed))
+    if (key == materialState.targetKey.load(std::memory_order_relaxed))
     {
-        auto& sample = g_mesh25SourceObservation;
+        auto& sample = materialState.sourceObservation;
         auto& count = modern ? sample.modernDraws : sample.legacyDraws;
         ++count;
         if (candidate) ++sample.modernCandidates;
         log = count <= 2 || (candidate && sample.modernCandidates <= 2);
-        hwnd = g_coreMaterialTargetHwnd.load(std::memory_order_relaxed);
+        hwnd = materialState.targetHwnd.load(std::memory_order_relaxed);
     }
     ReleaseSRWLockExclusive(&g_coreMaterialTargetLock);
     if (!log) return;
@@ -7093,9 +7248,10 @@ Mesh25MarkDirty_t g_mesh25MarkDirty = nullptr;
 
 static ULONGLONG Mesh25SubmissionSerial(std::uint64_t key)
 {
+    auto& materialState = CurrentMeshMaterial();
     AcquireSRWLockShared(&g_coreMaterialTargetLock);
-    const auto serial = key && key == g_coreMaterialTargetKey.load(std::memory_order_relaxed) &&
-        !g_unloading.load(std::memory_order_acquire) ? g_mesh25CaptureSerial : 0;
+    const auto serial = key && key == materialState.targetKey.load(std::memory_order_relaxed) &&
+        !g_unloading.load(std::memory_order_acquire) ? materialState.captureSerial : 0;
     ReleaseSRWLockShared(&g_coreMaterialTargetLock);
     return serial;
 }
@@ -7106,22 +7262,23 @@ static void PublishMesh25GeometryProof(std::uint64_t key, ULONGLONG serial,
 {
     if (!key || !serial || !g_mesh25ModernSourceReady) return;
     static_assert(sizeof(NativeMeshPoint3F) == 12 && sizeof(NativeMeshPoint2F) == 8);
+    auto& materialState = CurrentMeshMaterial();
     AcquireSRWLockExclusive(&g_coreMaterialTargetLock);
-    if (key == g_coreMaterialTargetKey.load(std::memory_order_relaxed) && serial == g_mesh25CaptureSerial &&
+    if (key == materialState.targetKey.load(std::memory_order_relaxed) && serial == materialState.captureSerial &&
         !g_unloading.load(std::memory_order_acquire))
     {
-        auto& proof = g_mesh25GeometryProofs[g_mesh25GeometryProofNext];
+        auto& proof = materialState.geometryProofs[materialState.geometryProofNext];
         proof.key = key;
         proof.serial = serial;
-        proof.revision = ++g_mesh25SourceObservation.submitted;
+        proof.revision = ++materialState.sourceObservation.submitted;
         proof.width = width;
         proof.height = height;
         proof.dragging = dragOffset != nullptr;
         proof.visualOffset = dragOffset ? *dragOffset : POINT{};
         std::memcpy(proof.positions, positions, sizeof(proof.positions));
         std::memcpy(proof.texture, texture, sizeof(proof.texture));
-        g_mesh25GeometryProofNext = (g_mesh25GeometryProofNext + 1) % ARRAYSIZE(g_mesh25GeometryProofs);
-        g_mesh25GeometryProofCount = std::min<unsigned>(g_mesh25GeometryProofCount + 1, ARRAYSIZE(g_mesh25GeometryProofs));
+        materialState.geometryProofNext = (materialState.geometryProofNext + 1) % ARRAYSIZE(materialState.geometryProofs);
+        materialState.geometryProofCount = std::min<unsigned>(materialState.geometryProofCount + 1, ARRAYSIZE(materialState.geometryProofs));
     }
     ReleaseSRWLockExclusive(&g_coreMaterialTargetLock);
 }
@@ -7137,20 +7294,15 @@ static bool MatchMesh25GeometryProof(const void* geometry, std::uint64_t key, UL
     const void* positions = ReadPointerMember(geometry, 0x60);
     const void* texture = ReadPointerMember(geometry, 0x78);
     const auto* indices = static_cast<const unsigned*>(ReadPointerMember(geometry, 0x90));
-    unsigned offset = 0;
-    for (unsigned y = 0; y + 1 < kCoreMeshSide; ++y)
-        for (unsigned x = 0; x + 1 < kCoreMeshSide; ++x)
-        {
-            const unsigned a = y * kCoreMeshSide + x, b = a + 1, c = a + kCoreMeshSide, d = c + 1;
-            for (unsigned expected : {a, c, b, b, c, d}) if (indices[offset++] != expected) return false;
-        }
+    if (!MeshTopologyMatches(indices, g_meshLaneIndex)) return false;
     bool matched = false;
+    auto& materialState = CurrentMeshMaterial();
     AcquireSRWLockShared(&g_coreMaterialTargetLock);
-    if (key == g_coreMaterialTargetKey.load(std::memory_order_relaxed) && serial == g_mesh25CaptureSerial)
-        for (unsigned i = 0; i < g_mesh25GeometryProofCount; ++i)
+    if (key == materialState.targetKey.load(std::memory_order_relaxed) && serial == materialState.captureSerial)
+        for (unsigned i = 0; i < materialState.geometryProofCount; ++i)
         {
-            const auto& proof = g_mesh25GeometryProofs[(g_mesh25GeometryProofNext +
-                ARRAYSIZE(g_mesh25GeometryProofs) - 1 - i) % ARRAYSIZE(g_mesh25GeometryProofs)];
+            const auto& proof = materialState.geometryProofs[(materialState.geometryProofNext +
+                ARRAYSIZE(materialState.geometryProofs) - 1 - i) % ARRAYSIZE(materialState.geometryProofs)];
             if (proof.key == key && proof.serial == serial &&
                 !std::memcmp(proof.positions, positions, sizeof(proof.positions)) &&
                 !std::memcmp(proof.texture, texture, sizeof(proof.texture)))
@@ -7206,7 +7358,8 @@ static void TraceMesh25Motion(const Mesh25MaterialScope& scope, long result)
         bool treated = false, shifted = false;
         Counts counts;
     };
-    static thread_local History h{};
+    static thread_local History histories[MAX_ANIMATION_SLOTS]{};
+    auto& h = histories[g_meshLaneIndex];
     if (h.epoch != scope.epoch || h.key != scope.key)
     {
         h = {};
@@ -7255,7 +7408,7 @@ static void TraceMesh25Motion(const Mesh25MaterialScope& scope, long result)
     const auto now = GetTickCount64();
     if (h.lastLog && now - h.lastLog < 750) return;
     h.lastLog = now;
-    const auto hwnd = g_coreMaterialTargetHwnd.load(std::memory_order_acquire);
+    const auto hwnd = CurrentMeshMaterial().targetHwnd.load(std::memory_order_acquire);
     Wh_Log(L"MESH REPLAY: HWND=%p thread=%lu rev=%llu passes=%u repeats=%u targetChanges=%u "
            L"trees=%u graphs=%u treated=%u treatmentChanges=%u revisionSwitches=%u inputs=%u screen=%u errors=%u",
            hwnd, GetCurrentThreadId(), h.revision, c.passes, c.repeats, c.targetChanges,
@@ -7274,17 +7427,18 @@ static long WithMesh25BackdropFrame(void* image, Mesh25MaterialScope& scope, Ren
 {
     IUnknown* geometry = nullptr;
     ULONGLONG serial = 0;
+    auto& materialState = CurrentMeshMaterial();
     AcquireSRWLockShared(&g_coreMaterialTargetLock);
     const auto* draw = Mesh25DrawCapture::current;
-    if (IsMesh25MaterialCurrent(scope) && g_mesh25ServerGeometry)
+    if (IsMesh25MaterialCurrent(scope) && materialState.serverGeometry)
     {
         // Synchronous lookups belong to this draw, even when another monitor
         // has already submitted newer geometry for the same source.
         geometry = draw && draw->image == image && draw->key == scope.key &&
-            draw->epoch == scope.epoch && draw->serial == g_mesh25CaptureSerial && draw->geometry
-            ? draw->geometry : g_mesh25ServerGeometry;
+            draw->epoch == scope.epoch && draw->serial == materialState.captureSerial && draw->geometry
+            ? draw->geometry : materialState.serverGeometry;
         geometry->AddRef();
-        serial = g_mesh25CaptureSerial;
+        serial = materialState.captureSerial;
     }
     ReleaseSRWLockShared(&g_coreMaterialTargetLock);
     CoreMeshFrame frame;
@@ -7300,7 +7454,7 @@ static long WithMesh25BackdropFrame(void* image, Mesh25MaterialScope& scope, Ren
         frame.image = image;
         frame.epoch = scope.epoch;
         frame.ready = ValidateCoreMeshFrame(frame, vertices, kCoreMeshVertices,
-            static_cast<const unsigned*>(ReadPointerMember(geometry, 0x90)), kCoreMeshIndices);
+            static_cast<const unsigned*>(ReadPointerMember(geometry, 0x90)), kCoreMeshIndices, g_meshLaneIndex);
         if (frame.ready) { scope.frame = &frame; scope.geometryReady = true; }
     }
     if (scope.frame && g_mesh25MaterialScope == &scope && !g_mesh25MaterialInCall)
@@ -7333,7 +7487,8 @@ static void* Mesh25ImageFromBitmapInterface(void* pointer, size_t offset, const 
 static void BindMesh25DrawCapture(const void* geometry, const void* effect, Mesh25DrawCapture& capture)
 {
     if (!g_mesh25ModernSourceReady || g_unloading.load(std::memory_order_acquire)) return;
-    const auto key = g_coreMaterialTargetKey.load(std::memory_order_acquire);
+    auto& materialState = CurrentMeshMaterial();
+    const auto key = materialState.targetKey.load(std::memory_order_acquire);
     const auto serial = Mesh25SubmissionSerial(key);
     capture.proofKey = key;
     capture.serial = serial;
@@ -7375,40 +7530,40 @@ static void BindMesh25DrawCapture(const void* geometry, const void* effect, Mesh
         ? static_cast<IUnknown*>(const_cast<void*>(geometry)) : nullptr;
     if (retainedGeometry) retainedGeometry->AddRef();
     AcquireSRWLockExclusive(&g_coreMaterialTargetLock);
-    if (key == g_coreMaterialTargetKey.load(std::memory_order_relaxed) && serial == g_mesh25CaptureSerial &&
-        g_mesh25ClientReady.load(std::memory_order_relaxed) && !g_unloading.load(std::memory_order_acquire))
+    if (!ImageInOtherLaneLocked(image) && key == materialState.targetKey.load(std::memory_order_relaxed) && serial == materialState.captureSerial &&
+        materialState.clientReady.load(std::memory_order_relaxed) && !g_unloading.load(std::memory_order_acquire))
     {
-        if (image != g_coreMaterialSourceImage.load(std::memory_order_relaxed) ||
-            source != g_coreMaterialSourceRoot.load(std::memory_order_relaxed))
+        if (image != materialState.sourceImage.load(std::memory_order_relaxed) ||
+            source != materialState.sourceRoot.load(std::memory_order_relaxed))
         {
-            retiredImage = std::exchange(g_mesh25ServerImage, retainedImage);
-            retiredSource = std::exchange(g_mesh25ServerSource, retainedSource);
+            retiredImage = std::exchange(materialState.serverImage, retainedImage);
+            retiredSource = std::exchange(materialState.serverSource, retainedSource);
             retainedImage = retainedSource = nullptr;
-            g_coreMaterialReadyKey.store(0, std::memory_order_release);
-            g_coreMaterialTargetEpoch.fetch_add(1, std::memory_order_release);
-            g_coreMaterialSourceRoot.store(source, std::memory_order_release);
-            g_coreMaterialSourceImage.store(image, std::memory_order_release);
+            materialState.readyKey.store(0, std::memory_order_release);
+            materialState.targetEpoch.store(++g_meshEpoch, std::memory_order_release);
+            materialState.sourceRoot.store(source, std::memory_order_release);
+            materialState.sourceImage.store(image, std::memory_order_release);
             capture.changed = true;
         }
-        auto& sample = g_mesh25SourceObservation;
+        auto& sample = materialState.sourceObservation;
         // A replay on another output must not roll the material back a frame.
         const bool current = capture.changed || revision >= sample.boundRevision;
         if (current) sample.boundRevision = revision;
-        if (current && retainedGeometry && retainedGeometry != g_mesh25ServerGeometry)
+        if (current && retainedGeometry && retainedGeometry != materialState.serverGeometry)
         {
-            retiredGeometry = std::exchange(g_mesh25ServerGeometry, retainedGeometry);
+            retiredGeometry = std::exchange(materialState.serverGeometry, retainedGeometry);
             retainedGeometry = nullptr;
         }
         capture.geometry = static_cast<IUnknown*>(const_cast<void*>(geometry));
         capture.key = key;
-        capture.epoch = g_coreMaterialTargetEpoch.load(std::memory_order_relaxed);
+        capture.epoch = materialState.targetEpoch.load(std::memory_order_relaxed);
         capture.root = source;
         capture.stage = L"Bound";
         // A draw can be replayed for multiple outputs. Invalidate once at the
         // draw boundary, never from inside EnsureRenderTargetBitmap.
-        refresh = capture.changed || (current && g_mesh25ServerGeometry &&
+        refresh = capture.changed || (current && materialState.serverGeometry &&
             g_mesh25BackdropRenderReady.load(std::memory_order_acquire) &&
-            g_mesh25BackdropSeen.load(std::memory_order_acquire) && revision > sample.requested);
+            materialState.backdropSeen.load(std::memory_order_acquire) && revision > sample.requested);
         if (refresh)
         {
             sample.requested = revision;
@@ -7425,7 +7580,7 @@ static void BindMesh25DrawCapture(const void* geometry, const void* effect, Mesh
     if (capture.changed)
     {
         Wh_Log(L"MESH 25H2 CAPTURE PEER: HWND=%p image=%p source=%p identity=submitted-geometry-and-native-bitmap",
-               g_coreMaterialTargetHwnd.load(std::memory_order_acquire), image, source);
+               materialState.targetHwnd.load(std::memory_order_acquire), image, source);
     }
     if (refresh && IsMesh25MaterialCurrent({image, nullptr, nullptr, capture.epoch, key}))
         g_mesh25MarkDirty(image);
@@ -7438,17 +7593,18 @@ static void CompleteMesh25DrawCapture(const Mesh25DrawCapture& capture, long res
         ReadPointerMember(capture.image, 0x88) == capture.root;
     if (valid) return;
     bool changed = false;
+    auto& materialState = CurrentMeshMaterial();
     AcquireSRWLockExclusive(&g_coreMaterialTargetLock);
-    if (capture.proofKey == g_coreMaterialTargetKey.load(std::memory_order_relaxed) &&
-        capture.serial == g_mesh25CaptureSerial &&
-        (!capture.key || capture.epoch == g_coreMaterialTargetEpoch.load(std::memory_order_relaxed)) &&
+    if (capture.proofKey == materialState.targetKey.load(std::memory_order_relaxed) &&
+        capture.serial == materialState.captureSerial &&
+        (!capture.key || capture.epoch == materialState.targetEpoch.load(std::memory_order_relaxed)) &&
         !g_unloading.load(std::memory_order_acquire))
-        changed = g_coreMaterialReadyKey.exchange(0, std::memory_order_acq_rel) != 0;
+        changed = materialState.readyKey.exchange(0, std::memory_order_acq_rel) != 0;
     ReleaseSRWLockExclusive(&g_coreMaterialTargetLock);
     if (changed)
     {
         Wh_Log(L"MESH 25H2 CAPTURE READY: HWND=%p ready=0 source=modern-draw",
-               g_coreMaterialTargetHwnd.load(std::memory_order_acquire));
+               materialState.targetHwnd.load(std::memory_order_acquire));
         RequestDwmScenePass();
     }
     // Queueing a draw cannot prove a valid texture. Only ImageRealize publishes readiness.
@@ -7461,16 +7617,17 @@ static void LogMesh25DrawCapture(const Mesh25DrawCapture& capture, long result)
     bool log = false;
     HWND hwnd = nullptr;
     unsigned proofs = 0;
+    auto& materialState = CurrentMeshMaterial();
     AcquireSRWLockExclusive(&g_coreMaterialTargetLock);
-    auto& sample = g_mesh25SourceObservation;
-    if (capture.proofKey == g_coreMaterialTargetKey.load(std::memory_order_relaxed) &&
-        capture.serial == g_mesh25CaptureSerial && !g_unloading.load(std::memory_order_acquire) &&
+    auto& sample = materialState.sourceObservation;
+    if (capture.proofKey == materialState.targetKey.load(std::memory_order_relaxed) &&
+        capture.serial == materialState.captureSerial && !g_unloading.load(std::memory_order_acquire) &&
         sample.drawBindLogs < 4 && (!sample.drawBindLogs || now - sample.drawBindLogAt >= 1000))
     {
         ++sample.drawBindLogs;
         sample.drawBindLogAt = now;
-        hwnd = g_coreMaterialTargetHwnd.load(std::memory_order_relaxed);
-        proofs = g_mesh25GeometryProofCount;
+        hwnd = materialState.targetHwnd.load(std::memory_order_relaxed);
+        proofs = materialState.geometryProofCount;
         log = true;
     }
     ReleaseSRWLockExclusive(&g_coreMaterialTargetLock);
@@ -7481,11 +7638,35 @@ static void LogMesh25DrawCapture(const Mesh25DrawCapture& capture, long result)
                    capture.resourceType, capture.realizationType);
 }
 
+// First cell routes identical-size windows. Binding still requires the entire
+// index buffer, positions, UVs and a submission from this capture generation.
+static unsigned Mesh25DrawLane(const void* geometry)
+{
+    const unsigned mask = g_meshMaterialMask.load(std::memory_order_acquire);
+    if (mask && ReadPointerMember(geometry, 0) == g_mesh25ModernGeometryVtable &&
+        ReadMesh25SpanCount(geometry, 0x90, sizeof(unsigned)) == kCoreMeshIndices)
+    {
+        const auto* indices = ReadPointerMember(geometry, 0x90);
+        for (unsigned i = 0; i < MAX_ANIMATION_SLOTS; ++i)
+        {
+            const auto cell = MeshFirstCell(i);
+            if ((mask & (1u << i)) && !std::memcmp(indices, cell.data(), cell.size() * sizeof(unsigned)))
+                return i;
+        }
+    }
+    return MAX_ANIMATION_SLOTS;
+}
+
 static long __cdecl Mesh25ModernDrawHook(void* builder, const void* geometry, void* effect)
 {
-    ObserveMesh25Draw(true, geometry, effect);
+    const auto index = Mesh25DrawLane(geometry);
+    MeshLaneScope lane(index < MAX_ANIMATION_SLOTS ? index : g_meshLaneIndex);
     Mesh25DrawCapture capture;
-    BindMesh25DrawCapture(geometry, effect, capture);
+    if (index < MAX_ANIMATION_SLOTS)
+    {
+        ObserveMesh25Draw(true, geometry, effect);
+        BindMesh25DrawCapture(geometry, effect, capture);
+    }
     const auto* previous = Mesh25DrawCapture::current;
     Mesh25DrawCapture::current = capture.key ? &capture : nullptr;
     const long result = g_mesh25ModernDrawOriginal(builder, geometry, effect);
@@ -7497,7 +7678,12 @@ static long __cdecl Mesh25ModernDrawHook(void* builder, const void* geometry, vo
 
 static long __cdecl Mesh25LegacyDrawHook(void* context, const void* geometry, void* image)
 {
-    ObserveMesh25Draw(false, geometry, image);
+    const auto index = FindMeshLane(&MeshMaterialState::sourceImage, image);
+    if (index < MAX_ANIMATION_SLOTS)
+    {
+        MeshLaneScope lane(index);
+        ObserveMesh25Draw(false, geometry, image);
+    }
     return g_mesh25LegacyDrawOriginal(context, geometry, image);
 }
 
@@ -8328,8 +8514,8 @@ static bool DrawMesh25BackdropBitmap(Mesh25MaterialScope& scope, const CoreResou
 // of every interior sample. Only the missing strips need new pixels.
 struct Mesh25EdgePlan
 {
-    CoreBackdropRect patches[9]{};
-    CoreBackdropAffine samples[9]{};
+    CoreBackdropRect patches[25]{};
+    CoreBackdropAffine samples[25]{};
     CoreMaterialSizeF size{};
     unsigned count = 0;
     float dx = 0, dy = 0;
@@ -8374,22 +8560,32 @@ static bool PlanMesh25Edges(Mesh25BackdropWarp& warp, const CoreMaterialInputMet
     if (width > 2048 || height > 2048 || width * height > budget ||
         std::abs(left) > 16384 || std::abs(top) > 16384) return false;
 
-    struct Axis { float cuts[4], scale[3], origin[3]; };
+    // Keep the real crop 1:1. Mirror at its texel boundaries, then
+    // reduce detail farther out. Both joins stay fixed as the mesh moves.
+    struct Axis { float cuts[6], scale[5], origin[5]; };
     const auto axis = [](double start, double end, double offset, double length)
     {
         Axis a{};
-        a.cuts[1] = float(std::clamp(start-offset, 0.0, length));
-        a.cuts[2] = float(std::clamp(end-offset, 0.0, length));
-        a.cuts[3] = float(length);
-        a.scale[1] = 1;
-        a.origin[1] = float(offset);
-        // Positive slopes keep the sampling matrices invertible even in corners.
-        for (unsigned i : {0u, 2u})
+        const double span = end - start;
+        const double band = std::clamp(std::floor(span / 8), 1.0, 12.0);
+        const double tail = std::min(2 * band, span - band - 0.5);
+        const double lo = start - offset, hi = end - offset;
+        const double cuts[] = {0, lo - band, lo, hi, hi + band, length};
+        for (unsigned i = 0; i < 6; ++i)
+            a.cuts[i] = float(std::clamp(cuts[i], 0.0, length));
+        a.scale[2] = 1;
+        a.origin[2] = float(offset);
+        a.scale[1] = a.scale[3] = -1;
+        a.origin[1] = float(start + lo);
+        a.origin[3] = float(end + hi);
+        for (unsigned i : {0u, 4u})
         {
-            const float size = a.cuts[i+1] - a.cuts[i];
-            if (size <= 0) continue;
-            a.scale[i] = 0.5f / std::max(size, 0.5f);
-            a.origin[i] = float(i ? end - 1 : start + 0.5) - a.cuts[i]*a.scale[i];
+            const double join = i ? hi + band : lo - band;
+            const double distance = i ? length - join : join;
+            if (distance <= 0) continue;
+            const double rate = std::min(0.5, tail / distance);
+            a.scale[i] = float(-rate);
+            a.origin[i] = float((i ? end - band : start + band) + rate * join);
         }
         return a;
     };
@@ -8398,7 +8594,7 @@ static bool PlanMesh25Edges(Mesh25BackdropWarp& warp, const CoreMaterialInputMet
     plan.size = {float(width), float(height)};
     plan.dx = float(-left);
     plan.dy = float(-top);
-    for (unsigned j = 0; j < 3; ++j) for (unsigned i = 0; i < 3; ++i)
+    for (unsigned j = 0; j < 5; ++j) for (unsigned i = 0; i < 5; ++i)
     {
         if (x.cuts[i] >= x.cuts[i+1] || y.cuts[j] >= y.cuts[j+1]) continue;
         plan.patches[plan.count] = {x.cuts[i], y.cuts[j], x.cuts[i+1], y.cuts[j+1]};
@@ -8630,7 +8826,7 @@ static void* __cdecl Mesh25EffectInputHook(void* image, void* output)
     // A cached transient brush sometimes asks outside RenderSubgraphs.
     // Use only the current verified draw and a freshly identified desktop input.
     const bool transient = !scope->graphContext &&
-        scope->key == g_meshTransientKey.load(std::memory_order_acquire);
+        scope->key == CurrentMeshMaterial().transientKey.load(std::memory_order_acquire);
     if (transient)
     {
         if (g_meshMaterialFrameTrace) ++g_meshMaterialFrameTrace->treatments;
@@ -8638,7 +8834,7 @@ static void* __cdecl Mesh25EffectInputHook(void* image, void* output)
     }
     auto* trace = g_meshMaterialFrameTrace;
     if (trace) { ++trace->callbacks; trace->fallback = L"DesktopSource"; }
-    g_mesh25BackdropSeen.store(true, std::memory_order_release);
+    CurrentMeshMaterial().backdropSeen.store(true, std::memory_order_release);
     scope->stage = L"DesktopSource";
     void* source = FindMesh25DesktopBackdrop(scope->context, image);
     if (!source || !scope->target) return result;
@@ -8677,7 +8873,10 @@ static void* __cdecl Mesh25EffectInputHook(void* image, void* output)
     const bool requireIdentity = g_meshDesktopCropOnly || (domain.installed && !valid);
     // A caption and body can own different desktop images in the same pass.
     const auto identity = reinterpret_cast<uintptr_t>(source);
-    if (!valid && scope->attempts < 2 && identity != scope->firstAttempt)
+    // A transient brush may ask twice for the same desktop in one draw.
+    // Revalidate the second request instead of switching to the unwarped input.
+    const bool repeat = transient && scope->firstDirectBound && scope->attempts == 1;
+    if (!valid && scope->attempts < 2 && (identity != scope->firstAttempt || repeat))
     {
         if (!scope->attempts) scope->firstAttempt = identity;
         ++scope->attempts;
@@ -8728,6 +8927,8 @@ static void* __cdecl Mesh25EffectInputHook(void* image, void* output)
         if (domain.installed && TryRenderMesh25Backdrop(*scope, image, source, native.input, output))
         {
             scope->backdropCaptureStage = L"DirectDesktop";
+            if (transient && scope->attempts == 1 && scope->firstAttempt == identity)
+                scope->firstDirectBound = true;
             if (trace) { ++trace->screen; ++trace->reused; }
             return result;
         }
@@ -8988,17 +9189,21 @@ static long __cdecl Mesh25TargetUpdateHook(void* self, const void* rect, int str
         g_mesh25MaterialScope = previous;
         return result;
     }
-    const auto epoch = g_coreMaterialTargetEpoch.load(std::memory_order_acquire);
-    void* image = g_coreMaterialSourceImage.load(std::memory_order_acquire);
+    const auto index = FindMeshLane(&MeshMaterialState::sourceImage, ReadPointerMember(self, 0));
+    if (index == MAX_ANIMATION_SLOTS) return paint();
+    MeshLaneScope lane(index);
+    auto& materialState = CurrentMeshMaterial();
+    const auto epoch = materialState.targetEpoch.load(std::memory_order_acquire);
+    void* image = materialState.sourceImage.load(std::memory_order_acquire);
     if (!image || ReadPointerMember(self, 0) != image) return paint();
-    const auto key = g_coreMaterialTargetKey.load(std::memory_order_acquire);
-    const auto* root = g_coreMaterialSourceRoot.load(std::memory_order_acquire);
+    const auto key = materialState.targetKey.load(std::memory_order_acquire);
+    const auto* root = materialState.sourceRoot.load(std::memory_order_acquire);
     Mesh25MaterialScope scope{image, target, nullptr, epoch, key};
     if (!root || !IsMesh25MaterialCurrent(scope) ||
         ReadPointerMember(image, 0) != g_mesh25CachedResourceVtable ||
         ReadPointerMember(image, 0x88) != root) return paint();
 
-    MeshMaterialCaptureTrace trace(g_coreMaterialTargetHwnd.load(std::memory_order_acquire), epoch, true);
+    MeshMaterialCaptureTrace trace(materialState.targetHwnd.load(std::memory_order_acquire), epoch, true);
     trace.frame.targetUpdates = 1;
     g_mesh25MaterialScope = &scope;
     const long result = WithMesh25BackdropFrame(image, scope, paint);
@@ -9284,14 +9489,14 @@ static void* GetShellMeshTransitionWindowData(const void* state)
 
 static bool HasPresentedLiveMesh(HWND hwnd)
 {
-    if (!g_nativeMeshActive.load(std::memory_order_acquire) ||
-        g_nativeMeshStopRequested.load(std::memory_order_acquire) ||
-        g_nativeMeshSourcePending.load(std::memory_order_acquire) ||
-        hwnd != g_nativeMeshHwnd.load(std::memory_order_acquire)) return false;
+    if (!CurrentMeshLane().active.load(std::memory_order_acquire) ||
+        CurrentMeshLane().stopRequested.load(std::memory_order_acquire) ||
+        CurrentMeshLane().sourcePending.load(std::memory_order_acquire) ||
+        hwnd != CurrentMeshLane().hwnd.load(std::memory_order_acquire)) return false;
 
-    const auto key = g_coreMaterialReadyKey.load(std::memory_order_acquire);
-    return key && hwnd == g_coreMaterialTargetHwnd.load(std::memory_order_acquire) &&
-           key == g_coreMaterialTargetKey.load(std::memory_order_acquire);
+    const auto key = CurrentMeshMaterial().readyKey.load(std::memory_order_acquire);
+    return key && hwnd == CurrentMeshMaterial().targetHwnd.load(std::memory_order_acquire) &&
+           key == CurrentMeshMaterial().targetKey.load(std::memory_order_acquire);
 }
 
 static bool __cdecl ShellAnimationsEnabledHook(const void* state)
@@ -9314,6 +9519,8 @@ static bool __cdecl ShellAnimationsEnabledHook(const void* state)
         return true;
     }
     if (!IsWindowVisible(hwnd) || IsIconic(hwnd) || !IsEligibleWindowForStateThrob(hwnd)) return true;
+    const auto index = FindMeshLane(&MeshMaterialState::targetHwnd, hwnd);
+    MeshLaneScope lane(index < MAX_ANIMATION_SLOTS ? index : g_meshLaneIndex);
     // An idle side snap can have a verified owner but no pre-transition rect.
     // Let the event thread use its last observed bounds, as on 23H2.
     const bool captured = g_mesh25Ready && ReadMesh25ShellTransitionBounds(state, hwnd, capturedBounds);
@@ -9333,13 +9540,13 @@ static bool __cdecl ShellAnimationsEnabledHook(const void* state)
         (captured ? QueueMesh25TransitionBounds(hwnd, capturedBounds, true) :
          PostThreadMessageW(thread, WM_WOBBLY_NATIVE_WINDOW_TRANSITION,
                             reinterpret_cast<WPARAM>(hwnd), NATIVE_TRANSITION_SHELL_CONFIRMED));
-    const auto captureKey = g_coreMaterialTargetKey.load(std::memory_order_acquire);
-    const bool bitmapReady = captureKey && hwnd == g_coreMaterialTargetHwnd.load(std::memory_order_acquire) &&
-        captureKey == g_coreMaterialReadyKey.load(std::memory_order_acquire);
+    const auto captureKey = CurrentMeshMaterial().targetKey.load(std::memory_order_acquire);
+    const bool bitmapReady = captureKey && hwnd == CurrentMeshMaterial().targetHwnd.load(std::memory_order_acquire) &&
+        captureKey == CurrentMeshMaterial().readyKey.load(std::memory_order_acquire);
     Wh_Log(L"MESH SHELL TRANSITION: HWND=%p source=%s build=%s bitmapReady=%d sourcePending=%d sceneReady=%d bounds=%s", hwnd,
            takeOver ? (liveReady ? L"live-mesh" : L"live-window-bridge") : L"native-scene-not-ready",
            g_mesh25Ready ? L"25H2" : L"23H2", bitmapReady,
-           g_nativeMeshSourcePending.load(std::memory_order_acquire), sceneReady, captured ? L"captured" : L"observed");
+           index < MAX_ANIMATION_SLOTS && CurrentMeshLane().sourcePending.load(std::memory_order_acquire), sceneReady, captured ? L"captured" : L"observed");
     // Let PostTransition take its own immediate completion and cleanup path.
     return !takeOver;
 }
@@ -9534,25 +9741,25 @@ static bool ReadNativeOpacity(void* visual, double& opacity, size_t offset = 0xC
 
 static void RestoreNativeOriginal(NativeMeshState& state, bool pending = false)
 {
-    g_nativeMeshSourcePending.store(pending, std::memory_order_release);
+    CurrentMeshLane().sourcePending.store(pending, std::memory_order_release);
     if (!state.originalHidden) return;
     double current = 0.0;
     const bool owned = ReadNativeOpacity(state.root, current, state.uses25H2Capture ? 0x78 : 0xC0) &&
                        current == kNativeOriginalOpacity;
     if (owned && g_nativeVisualSetOpacity) g_nativeVisualSetOpacity(state.root, state.originalOpacity);
     state.originalHidden = false;
-    Wh_Log(L"MESH ORIGINAL RESTORED: HWND=%p propertyOwned=%d", state.hwnd, owned);
+    Wh_Log(L"MESH ORIGINAL RESTORED: HWND=%p propertyOwned=%d slot=%u", state.hwnd, owned, g_meshLaneIndex);
 }
 
 static bool MaintainNativeOriginalHide(NativeMeshState& state, bool transition = false)
 {
     const auto key = state.materialKey;
-    if (!key || key != g_coreMaterialTargetKey.load(std::memory_order_acquire)) return false;
+    if (!key || key != CurrentMeshMaterial().targetKey.load(std::memory_order_acquire)) return false;
     double current = 0.0;
     const size_t opacityOffset = state.uses25H2Capture ? 0x78 : 0xC0;
     if (state.originalHidden)
     {
-        if (g_coreMaterialReadyKey.load(std::memory_order_acquire) != key ||
+        if (CurrentMeshMaterial().readyKey.load(std::memory_order_acquire) != key ||
             !ReadNativeOpacity(state.root, current, opacityOffset)) return false;
         if (current == kNativeOriginalOpacity) return true;
         if (!transition || !state.uses25H2Capture || current != 1.0 || state.originalOpacity != 1.0)
@@ -9561,7 +9768,7 @@ static bool MaintainNativeOriginalHide(NativeMeshState& state, bool transition =
         // existing bitmap and recheck ownership before suppressing it again.
         state.originalHidden = false;
     }
-    if (g_coreMaterialReadyKey.load(std::memory_order_acquire) != key)
+    if (CurrentMeshMaterial().readyKey.load(std::memory_order_acquire) != key)
     {
         const bool waiting = GetTickCount64() - state.attachedAt < 1500;
         if (!state.uses25H2Capture) return waiting;
@@ -9580,15 +9787,15 @@ static bool MaintainNativeOriginalHide(NativeMeshState& state, bool transition =
     if (!state.capturedRepresentation || !g_nativeVisualSetOpacity || !separate ||
         !ReadNativeOpacity(state.root, state.originalOpacity, opacityOffset) || state.originalOpacity != 1.0)
         return false;
-    if (g_coreMaterialReadyKey.load(std::memory_order_acquire) != key ||
-        g_coreMaterialTargetKey.load(std::memory_order_acquire) != key) return false;
+    if (CurrentMeshMaterial().readyKey.load(std::memory_order_acquire) != key ||
+        CurrentMeshMaterial().targetKey.load(std::memory_order_acquire) != key) return false;
     state.originalHidden = true;
     g_nativeVisualSetOpacity(state.root, kNativeOriginalOpacity);
-    g_nativeMeshSourcePending.store(false, std::memory_order_release);
-    Wh_Log(L"MESH ORIGINAL SUPPRESSED: HWND=%p opacity=%.8f source=%s firstFrameMs=%llu",
+    CurrentMeshLane().sourcePending.store(false, std::memory_order_release);
+    Wh_Log(L"MESH ORIGINAL SUPPRESSED: HWND=%p opacity=%.8f source=%s firstFrameMs=%llu slot=%u",
            state.hwnd, kNativeOriginalOpacity,
            state.uses25H2Capture ? L"IndependentSubtree25H2" : L"OwnedRepresentation",
-           GetTickCount64() - state.attachedAt);
+           GetTickCount64() - state.attachedAt, g_meshLaneIndex);
     return true;
 }// Native capture source end.
 
@@ -9632,16 +9839,16 @@ static void InvalidateAnimationTransformForNativeMesh(HWND hwnd)
 
 static bool DetachNativeMesh(const wchar_t* reason)
 {
-    auto& state = g_nativeMeshState;
-    g_nativeMeshStopRequested.store(true, std::memory_order_release);
+    auto& state = CurrentMeshLane().state;
+    CurrentMeshLane().stopRequested.store(true, std::memory_order_release);
     RestoreNativeOriginal(state);
     NativeCaptureGuard captureGuard(state.capturedRepresentation != nullptr,
         state.uses25H2Capture || g_nativeCapturedSourceReady ? g_nativeCaptureCriticalSection : nullptr);
     if (!captureGuard.acquired()) { RequestDwmScenePass(); return false; }
     if (!state.visual)
     {
-        g_nativeMeshHwnd.store(nullptr, std::memory_order_release);
-        g_nativeMeshActive.store(false, std::memory_order_release);
+        CurrentMeshLane().hwnd.store(nullptr, std::memory_order_release);
+        CurrentMeshLane().active.store(false, std::memory_order_release);
         return true;
     }
     void* parent = ReadPointerMember(state.visual, 0x18);
@@ -9660,12 +9867,12 @@ static bool DetachNativeMesh(const wchar_t* reason)
         return false;
     }
     HWND hwnd = state.hwnd;
-    Wh_Log(L"%s: HWND=%p reason=%s", state.uses25H2Capture ?
-        L"MESH 25H2 DETACHED" : L"NATIVE MESH DETACHED", hwnd, reason);
+    Wh_Log(L"%s: HWND=%p reason=%s slot=%u", state.uses25H2Capture ?
+        L"MESH 25H2 DETACHED" : L"NATIVE MESH DETACHED", hwnd, reason, g_meshLaneIndex);
     ReleaseNativeMeshState(state);
-    g_nativeMeshHwnd.store(nullptr, std::memory_order_release);
-    g_nativeMeshActive.store(false, std::memory_order_release);
-    g_nativeMeshStopRequested.store(false, std::memory_order_release);
+    CurrentMeshLane().hwnd.store(nullptr, std::memory_order_release);
+    CurrentMeshLane().active.store(false, std::memory_order_release);
+    CurrentMeshLane().stopRequested.store(false, std::memory_order_release);
     if (!g_unloading.load(std::memory_order_acquire))
         InvalidateAnimationTransformForNativeMesh(hwnd);
     return true;
@@ -9792,6 +9999,20 @@ static constexpr auto kNativeMeshIndices = []
     }
     return indices;
 }();
+
+// A cyclic rotation changes neither the winding nor the interpolated pixels.
+static_assert(MAX_ANIMATION_SLOTS <= 9);
+static constexpr auto kMesh25Indices = []
+{
+    std::array<std::array<unsigned, NATIVE_MESH_INDEX_COUNT>, MAX_ANIMATION_SLOTS> slots{};
+    for (unsigned i = 0; i < slots.size(); ++i)
+    {
+        slots[i] = kNativeMeshIndices;
+        const auto cell = MeshFirstCell(i);
+        for (unsigned j = 0; j < cell.size(); ++j) slots[i][j] = cell[j];
+    }
+    return slots;
+}();
 // Native mesh math end.
 static_assert(GRID_WIDTH == 4 && GRID_HEIGHT == 4);
 static_assert(NATIVE_MESH_SIDE == kCoreMeshSide && NATIVE_MESH_VERTEX_COUNT == kCoreMeshVertices && NATIVE_MESH_INDEX_COUNT == kCoreMeshIndices);
@@ -9814,7 +10035,7 @@ static long UploadNativeMeshVertices(void* mesh, bool floatCoordinates,
                           static_cast<float>(coordinates[i].y)};
         const auto serial = Mesh25SubmissionSerial(captureKey);
         const long result = g_nativeMeshUpdateMeshFloat(mesh, 0, positions, texture,
-            NATIVE_MESH_VERTEX_COUNT, kNativeMeshIndices.data(), NATIVE_MESH_INDEX_COUNT);
+            NATIVE_MESH_VERTEX_COUNT, kMesh25Indices[g_meshLaneIndex].data(), NATIVE_MESH_INDEX_COUNT);
         if (result >= 0) PublishMesh25GeometryProof(captureKey, serial, positions, texture,
             width + 2 * padding, height + 2 * padding, dragOffset);
         return result;
@@ -9865,18 +10086,15 @@ static void UpdateNativeVertexMesh(NativeMeshState& state, const RECT* sourceBou
     ULONGLONG revision = 0;
     bool found = false;
     AcquireSRWLockShared(&g_animationSlotsLock);
-    for (const WindowAnimationSlot& slot : g_animationSlots)
+    const auto& slot = g_animationSlots[g_meshLaneIndex];
+    if (slot.active && !slot.retiring && slot.hwnd == state.hwnd)
     {
-        if (slot.active && slot.hwnd == state.hwnd)
-        {
-            physics = slot.mesh;
-            physicsRect = slot.meshWindowRect;
-            geometrySprings = slot.mesh.geometrySprings;
-            generation = slot.generation;
-            revision = slot.meshRevision;
-            found = true;
-            break;
-        }
+        physics = slot.mesh;
+        physicsRect = slot.meshWindowRect;
+        geometrySprings = slot.mesh.geometrySprings;
+        generation = slot.generation;
+        revision = slot.meshRevision;
+        found = true;
     }
     ReleaseSRWLockShared(&g_animationSlotsLock);
     if (!found)
@@ -9894,7 +10112,7 @@ static void UpdateNativeVertexMesh(NativeMeshState& state, const RECT* sourceBou
         return;
     }
     if (state.meshGeneration == generation && state.submittedMeshRevision == revision &&
-        (!state.uses25H2Capture || state.geometrySubmitted))
+        state.geometrySubmitted)
         return;
 
     Vec2 control[GRID_POINT_COUNT] = {};
@@ -9937,10 +10155,10 @@ static void UpdateNativeVertexMesh(NativeMeshState& state, const RECT* sourceBou
     }
     state.meshGeneration = generation;
     state.submittedMeshRevision = revision;
-    if (state.uses25H2Capture && !state.geometrySubmitted)
+    if (!state.geometrySubmitted)
     {
         state.geometrySubmitted = true;
-        if (state.originalHidden) return;
+        if (!state.uses25H2Capture || state.originalHidden) return;
         Wh_Log(L"MESH 25H2 FIRST GEOMETRY: HWND=%p controls=%u vertices=%u transition=%d",
                state.hwnd, GRID_POINT_COUNT, NATIVE_MESH_VERTEX_COUNT, geometrySprings);
     }
@@ -10088,9 +10306,9 @@ static bool MaintainMesh25Presentation(NativeMeshState& state, bool transition)
 {
     const auto key = state.materialKey;
     if (!key || !state.captureRoot || !state.visual || !g_nativeVisualSetOpacity ||
-        key != g_coreMaterialTargetKey.load(std::memory_order_acquire)) return false;
+        key != CurrentMeshMaterial().targetKey.load(std::memory_order_acquire)) return false;
 
-    const bool ready = g_coreMaterialReadyKey.load(std::memory_order_acquire) == key;
+    const bool ready = CurrentMeshMaterial().readyKey.load(std::memory_order_acquire) == key;
     if (state.originalHidden && !ready)
     {
         // Never keep a window suppressed on the strength of a previous frame.
@@ -10124,14 +10342,14 @@ static bool MaintainMesh25Presentation(NativeMeshState& state, bool transition)
 static void MaintainNativeMesh()
 {
     if (!IsOnDwmSceneThread() ||
-        !g_nativeMeshActive.load(std::memory_order_acquire))
+        !CurrentMeshLane().active.load(std::memory_order_acquire))
         return;
-    auto& state = g_nativeMeshState;
+    auto& state = CurrentMeshLane().state;
     NativeCaptureGuard captureGuard(state.capturedRepresentation != nullptr,
         state.uses25H2Capture || g_nativeCapturedSourceReady ? g_nativeCaptureCriticalSection : nullptr);
     if (!captureGuard.acquired()) return;
     if (g_unloading.load(std::memory_order_acquire) ||
-        g_nativeMeshStopRequested.load(std::memory_order_acquire))
+        CurrentMeshLane().stopRequested.load(std::memory_order_acquire))
     {
         DetachNativeMesh(g_unloading.load(std::memory_order_acquire)
                                   ? L"unload"
@@ -10174,11 +10392,10 @@ static void MaintainNativeMesh()
         if (state.uses25H2Capture && state.originalHidden)
         {
             AcquireSRWLockShared(&g_animationSlotsLock);
-            for (const auto& slot : g_animationSlots)
-                if (slot.active && !slot.retiring && slot.hwnd == state.hwnd &&
-                    slot.generation == state.meshGeneration &&
-                    (slot.meshWindowState || slot.meshPrepareUntil > GetTickCount64()))
-                { transition = true; break; }
+            const auto& slot = g_animationSlots[g_meshLaneIndex];
+            transition = slot.active && !slot.retiring && slot.hwnd == state.hwnd &&
+                slot.generation == state.meshGeneration &&
+                (slot.meshWindowState || slot.meshPrepareUntil > GetTickCount64());
             ReleaseSRWLockShared(&g_animationSlotsLock);
         }
         if (state.uses25H2Capture ? !MaintainMesh25Presentation(state, transition)
@@ -10201,13 +10418,9 @@ static void MaintainNativeMesh()
         {
             bool moving = false;
             AcquireSRWLockShared(&g_animationSlotsLock);
-            for (const auto& slot : g_animationSlots)
-                if (slot.active && slot.hwnd == state.hwnd &&
-                    slot.generation == state.meshGeneration)
-                {
-                    moving = slot.dragging && !slot.mesh.resizing;
-                    break;
-                }
+            const auto& slot = g_animationSlots[g_meshLaneIndex];
+            moving = slot.active && slot.hwnd == state.hwnd && slot.generation == state.meshGeneration &&
+                slot.dragging && !slot.mesh.resizing;
             ReleaseSRWLockShared(&g_animationSlotsLock);
             if (moving)
             {
@@ -10237,20 +10450,14 @@ static void MaintainNativeMesh()
     }
 }
 
-static bool HasAttachableNativeMeshSlot(HWND hwnd, ULONGLONG generation = 0)
+static bool HasAttachableNativeMeshSlot(HWND hwnd, ULONGLONG generation = 0,
+                                        ULONGLONG* attachedGeneration = nullptr)
 {
-    bool attachable = false;
     AcquireSRWLockShared(&g_animationSlotsLock);
-    for (const WindowAnimationSlot& slot : g_animationSlots)
-    {
-        if (slot.active && slot.hwnd == hwnd &&
-            (!generation || slot.generation == generation) &&
-            slot.settings.rendererMode == RendererMode::Mesh)
-        {
-            attachable = true;
-            break;
-        }
-    }
+    const auto& slot = g_animationSlots[g_meshLaneIndex];
+    const bool attachable = slot.active && !slot.retiring && slot.hwnd == hwnd &&
+        (!generation || slot.generation == generation) && slot.settings.rendererMode == RendererMode::Mesh;
+    if (attachable && attachedGeneration) *attachedGeneration = slot.generation;
     ReleaseSRWLockShared(&g_animationSlotsLock);
     return attachable;
 }
@@ -10266,14 +10473,14 @@ static bool TryAttachNativeMesh(HWND hwnd, void* topLevelWindow, void* root,
     const bool meshSelected = GetSettingsSnapshot().rendererMode == RendererMode::Mesh;
     if (!meshSelected || !NativeMeshAbiVerified() ||
         !g_topLevelWindowGetRootVisual ||
-        g_nativeMeshActive.load(std::memory_order_acquire) ||
+        CurrentMeshLane().active.load(std::memory_order_acquire) ||
         g_unloading.load(std::memory_order_acquire))
     {
         Wh_Log(L"NATIVE MESH SKIPPED: HWND=%p mesh=%d abi=%d",
                hwnd, meshSelected, NativeMeshAbiVerified());
         return false;
     }
-    g_nativeMeshStopRequested.store(false, std::memory_order_release);
+    CurrentMeshLane().stopRequested.store(false, std::memory_order_release);
     if (!IsNativeMeshSourceCurrent(topLevelWindow, root, sourceProxy, backdropSource))
         return false;
     void* collection = FindNativeMeshSiblingCollection(root);
@@ -10291,7 +10498,7 @@ static bool TryAttachNativeMesh(HWND hwnd, void* topLevelWindow, void* root,
     pending.imageSourceProxy = imageSourceProxy;
     pending.sourceOwner = ReadPointerMember(root, 0x18);
     pending.backdropSource = backdropSource;
-    pending.materialKey = g_coreMaterialTargetKey.load(std::memory_order_acquire);
+    pending.materialKey = CurrentMeshMaterial().targetKey.load(std::memory_order_acquire);
     pending.sourcePadding = sourcePadding;
     pending.width = width;
     pending.height = height;
@@ -10323,7 +10530,7 @@ static bool TryAttachNativeMesh(HWND hwnd, void* topLevelWindow, void* root,
     if (result >= 0)
     {
         stage = L"ValidateSibling";
-        if (!IsWindow(hwnd) || !HasAttachableNativeMeshSlot(hwnd) ||
+        if (!IsWindow(hwnd) || !HasAttachableNativeMeshSlot(hwnd, 0, &pending.meshGeneration) ||
             FindNativeMeshSiblingCollection(root) != collection ||
             (capturedRepresentation && GetNativeCapturedSource(capturedRepresentation) != imageSourceProxy) ||
             !IsNativeMeshSourceCurrent(topLevelWindow, root, sourceProxy, backdropSource))
@@ -10363,17 +10570,17 @@ static bool TryAttachNativeMesh(HWND hwnd, void* topLevelWindow, void* root,
         pending.mesh = mesh;
         pending.instruction = instruction;
         image = group = mesh = instruction = nullptr;
-        g_nativeMeshState = pending;
-        g_nativeMeshHwnd.store(hwnd, std::memory_order_release);
-        g_nativeMeshActive.store(true, std::memory_order_release);
-        g_nativeMeshSourcePending.store(true, std::memory_order_release);
+        CurrentMeshLane().state = pending;
+        CurrentMeshLane().hwnd.store(hwnd, std::memory_order_release);
+        CurrentMeshLane().sourcePending.store(true, std::memory_order_release);
+        CurrentMeshLane().active.store(true, std::memory_order_release);
         PostThreadMessageW(g_eventThreadMessageTarget.load(std::memory_order_acquire), WM_NULL, 0, 0);
         InvalidateAnimationTransformForNativeMesh(hwnd);
         Wh_Log(L"NATIVE MESH ATTACHED: HWND=%p root=%p "
-               L"visual=%p source=%s path=%s duration=until-slot-retirement snapshot=none",
+               L"visual=%p source=%s path=%s duration=until-slot-retirement snapshot=none slot=%u",
                hwnd, root, pending.visual,
                backdropSource ? L"BackgroundTreatment" : L"WindowBorder",
-               L"DrawMesh2D");
+               L"DrawMesh2D", g_meshLaneIndex);
         RequestDwmScenePass();
         return true;
     }
@@ -10389,9 +10596,9 @@ static bool TryAttachNativeMesh(HWND hwnd, void* topLevelWindow, void* root,
         pending.mesh = mesh;
         pending.instruction = instruction;
         image = group = mesh = instruction = nullptr;
-        g_nativeMeshState = pending;
-        g_nativeMeshHwnd.store(hwnd, std::memory_order_release);
-        g_nativeMeshActive.store(true, std::memory_order_release);
+        CurrentMeshLane().state = pending;
+        CurrentMeshLane().hwnd.store(hwnd, std::memory_order_release);
+        CurrentMeshLane().active.store(true, std::memory_order_release);
         DetachNativeMesh(L"failed-attach");
     }
     else
@@ -10469,7 +10676,7 @@ static void CreateNativeMeshSource(HWND hwnd, void* windowData, void* topLevelWi
                                  void* sourceVisualProxy)
 {
     if (!IsOnDwmSceneThread() || !IsVisualProxyPointerValid(sourceVisualProxy) ||
-        g_nativeMeshActive.load(std::memory_order_acquire))
+        CurrentMeshLane().active.load(std::memory_order_acquire))
     {
         return;
     }
@@ -10482,11 +10689,11 @@ static void CreateNativeMeshSource(HWND hwnd, void* windowData, void* topLevelWi
     if (!HasAttachableNativeMeshSlot(hwnd))
         return;
     ULONGLONG now = GetTickCount64();
-    if (g_nativeMeshLastAttemptHwnd == hwnd &&
-        now < g_nativeMeshRetryAt)
+    if (CurrentMeshLane().lastAttemptHwnd == hwnd &&
+        now < CurrentMeshLane().retryAt)
         return;
-    g_nativeMeshLastAttemptHwnd = hwnd;
-    g_nativeMeshRetryAt = now + 8;
+    CurrentMeshLane().lastAttemptHwnd = hwnd;
+    CurrentMeshLane().retryAt = now + 8;
     void* compositor = g_dwmCompositor.load(std::memory_order_acquire);
     void* expectedVtable =
         g_nativeMeshImageVtable.load(std::memory_order_acquire);
@@ -10522,7 +10729,7 @@ static void CreateNativeMeshSource(HWND hwnd, void* windowData, void* topLevelWi
     }
     NativeCaptureGuard captureGuard(true);
     if (!captureGuard.acquired()) return;
-    g_nativeMeshRetryAt = now + 120;
+    CurrentMeshLane().retryAt = now + 120;
     Wh_Log(L"NATIVE MESH SOURCE CHOICE: HWND=%p source=%s visual=%p proxy=%p "
            L"host=%p", hwnd,
            backdropSource ? L"BackgroundTreatment" : L"WindowBorder",
@@ -10566,7 +10773,7 @@ static void CreateNativeMeshSource(HWND hwnd, void* windowData, void* topLevelWi
     if (createResult >= 0 && exactImageType)
     {
         SelectNativeMeshMaterial(image, imageSourceProxy, hwnd, false);
-        result = g_coreMaterialTargetKey.load(std::memory_order_acquire)
+        result = CurrentMeshMaterial().targetKey.load(std::memory_order_acquire)
             ? UpdateNativeMeshSourceImage(image, imageSourceProxy, width, height, sourcePadding)
             : E_NOINTERFACE;
         if (result >= 0)
@@ -10608,7 +10815,7 @@ static void CreateMesh25Source(HWND hwnd, ULONGLONG generation, void* windowData
 {
     if (!IsOnDwmSceneThread() || !windowData || !topLevelWindow ||
         !IsVisualProxyPointerValid(originalProxy) ||
-        g_nativeMeshActive.load(std::memory_order_acquire) ||
+        CurrentMeshLane().active.load(std::memory_order_acquire) ||
         !HasAttachableNativeMeshSlot(hwnd, generation))
         return;
     if (GetSettingsSnapshot().rendererMode != RendererMode::Mesh) return;
@@ -10620,8 +10827,8 @@ static void CreateMesh25Source(HWND hwnd, ULONGLONG generation, void* windowData
     void* compositor = g_dwmCompositor.load(std::memory_order_acquire);
     if (!IsDwmObjectPointerValid(compositor, g_compositorVtable)) return;
 
-    g_nativeMeshLastAttemptHwnd = hwnd;
-    g_nativeMeshRetryAt = GetTickCount64() + 160;
+    CurrentMeshLane().lastAttemptHwnd = hwnd;
+    CurrentMeshLane().retryAt = GetTickCount64() + 160;
     void* completeRoot = g_topLevelWindowGetRootVisual(topLevelWindow, 0);
     if (ReadPointerMember(completeRoot, 0x10) != originalProxy)
     {
@@ -10722,7 +10929,7 @@ static void CreateMesh25Source(HWND hwnd, ULONGLONG generation, void* windowData
     {
         stage = L"ObserveIndependentSource";
         SelectNativeMeshMaterial(pending.image, pending.imageSourceProxy, hwnd, true);
-        pending.materialKey = g_coreMaterialTargetKey.load(std::memory_order_acquire);
+        pending.materialKey = CurrentMeshMaterial().targetKey.load(std::memory_order_acquire);
         if (!pending.materialKey) result = E_NOINTERFACE;
     }
     if (result >= 0)
@@ -10788,7 +10995,7 @@ static void CreateMesh25Source(HWND hwnd, ULONGLONG generation, void* windowData
         else
         {
             g_mesh25SetOffset(pending.visual, &offset);
-            g_nativeMeshStopRequested.store(false, std::memory_order_release);
+            CurrentMeshLane().stopRequested.store(false, std::memory_order_release);
             result = g_nativeMeshInsertRelative(collection, pending.visual, topLevelWindow, true, false);
         }
     }
@@ -10800,21 +11007,21 @@ static void CreateMesh25Source(HWND hwnd, ULONGLONG generation, void* windowData
     else
     {
         pending.attachedAt = GetTickCount64();
-        g_nativeMeshState = pending;
-        g_nativeMeshHwnd.store(hwnd, std::memory_order_release);
-        g_nativeMeshSourcePending.store(true, std::memory_order_release);
-        g_nativeMeshActive.store(true, std::memory_order_release);
+        CurrentMeshLane().state = pending;
+        CurrentMeshLane().hwnd.store(hwnd, std::memory_order_release);
+        CurrentMeshLane().sourcePending.store(true, std::memory_order_release);
+        CurrentMeshLane().active.store(true, std::memory_order_release);
         if (result < 0) DetachNativeMesh(L"mesh25-insert-failed");
         else
         {
-            UpdateNativeVertexMesh(g_nativeMeshState, &sourceBounds, &offset);
+            UpdateNativeVertexMesh(CurrentMeshLane().state, &sourceBounds, &offset);
             PostThreadMessageW(g_eventThreadMessageTarget.load(std::memory_order_acquire), WM_NULL, 0, 0);
         }
     }
     Wh_Log(L"MESH 25H2 ATTACH: HWND=%p stage=%s result=0x%08X attached=%d "
-           L"size=%dx%d padding=%d captureDepth=%d independentSource=%d",
+           L"size=%dx%d padding=%d captureDepth=%d independentSource=%d slot=%u",
            hwnd, stage, static_cast<unsigned>(result), result >= 0 && attachedParent == parent,
-           width, height, padding, captureDepth, pending.captureRoot != nullptr);
+           width, height, padding, captureDepth, pending.captureRoot != nullptr, g_meshLaneIndex);
 }
 
 static void BindPendingAnimationSlotTransforms(bool validateCurrentVisuals, bool geometryBridgeOnly = false)
@@ -10843,6 +11050,7 @@ static void BindPendingAnimationSlotTransforms(bool validateCurrentVisuals, bool
     }
     for (int i = 0; i < MAX_ANIMATION_SLOTS; i++)
     {
+        MeshLaneScope lane(i);
         HWND hwnd = nullptr;
         ULONGLONG generation = 0;
         ULONGLONG rebindRevision = 0;
@@ -10860,8 +11068,8 @@ static void BindPendingAnimationSlotTransforms(bool validateCurrentVisuals, bool
         const bool capturePending = (slot.dragging || slot.mesh.geometrySprings || slot.meshPrepareUntil > now) &&
             slot.settings.rendererMode == RendererMode::Mesh &&
             g_meshWindowTransitionsReady.load(std::memory_order_acquire) &&
-            !g_nativeMeshActive.load(std::memory_order_acquire) &&
-            (slot.hwnd != g_nativeMeshLastAttemptHwnd || now >= g_nativeMeshRetryAt);
+            !CurrentMeshLane().active.load(std::memory_order_acquire) &&
+            (slot.hwnd != CurrentMeshLane().lastAttemptHwnd || now >= CurrentMeshLane().retryAt);
         bindingPending = !slot.transformAttached ||
                          (affineStateThrob && !slot.transitionTransformAttached) ||
                          slot.transformRebindRevision != slot.submittedTransformRebindRevision;
@@ -10936,8 +11144,8 @@ static void BindPendingAnimationSlotTransforms(bool validateCurrentVisuals, bool
                 transitionVisualProxy = GetTransitionVisualProxy(topLevelWindow3D);
             }
         }
-        if (!geometryBridgeOnly && topLevelVisualProxy &&
-            !g_nativeMeshActive.load(std::memory_order_acquire))
+        if (!geometryBridgeOnly && topLevelVisualProxy && !MeshWindowInOtherLane(hwnd) &&
+            !CurrentMeshLane().active.load(std::memory_order_acquire))
         {
             if (createMesh25)
                 CreateMesh25Source(hwnd, generation, windowData, topLevelWindow, topLevelVisualProxy);
@@ -11116,7 +11324,11 @@ static void SubmitPendingWobblySceneWork()
     ULONGLONG submittedThrough = g_sceneRequestedSerial.load(std::memory_order_acquire);
     g_scenePassCounter.fetch_add(1, std::memory_order_release);
     if (!g_unloading.load(std::memory_order_acquire)) RefreshMeshWindowStateGeometry(true);
-    MaintainNativeMesh();
+    for (unsigned i = 0; i < MAX_ANIMATION_SLOTS; ++i)
+    {
+        MeshLaneScope lane(i);
+        MaintainNativeMesh();
+    }
     // Restore retiring/quiet windows before discovery, creation or normal rendering.
     RestorePendingAnimationIdentities();
     if (!g_unloading.load(std::memory_order_acquire))
@@ -11147,7 +11359,7 @@ static void SubmitPendingWobblySceneWork()
 
 static bool HasPendingWobblySceneWork()
 {
-    return g_nativeMeshActive.load(std::memory_order_acquire) ||
+    return AnyNativeMeshActive() ||
            g_sceneRequestedSerial.load(std::memory_order_acquire) >
                g_sceneSubmittedSerial.load(std::memory_order_acquire) ||
            g_existingWindowBackfillIndex.load(std::memory_order_acquire) <
@@ -13303,6 +13515,7 @@ static void ApplyAnimationSlotTransform(int slotIndex, bool identityOnly)
     {
         return;
     }
+    MeshLaneScope lane(slotIndex);
     struct RenderSnapshot
     {
         ULONGLONG generation;
@@ -13335,10 +13548,10 @@ static void ApplyAnimationSlotTransform(int slotIndex, bool identityOnly)
         snapshot.hwnd = slot.hwnd;
         snapshot.matrixTransformProxy = slot.matrixTransformProxy;
         nativeMeshActive = slot.settings.rendererMode == RendererMode::Mesh &&
-            g_nativeMeshActive.load(std::memory_order_acquire) &&
-            g_nativeMeshHwnd.load(std::memory_order_acquire) == slot.hwnd &&
-            (!g_mesh25Ready || (!g_nativeMeshStopRequested.load(std::memory_order_acquire) &&
-                                !g_nativeMeshSourcePending.load(std::memory_order_acquire)));
+            CurrentMeshLane().active.load(std::memory_order_acquire) &&
+            CurrentMeshLane().hwnd.load(std::memory_order_acquire) == slot.hwnd &&
+            (!g_mesh25Ready || (!CurrentMeshLane().stopRequested.load(std::memory_order_acquire) &&
+                                !CurrentMeshLane().sourcePending.load(std::memory_order_acquire)));
         // Keep the source neutral once the native mesh has a usable frame.
         identityUpdate = (slot.mesh.geometrySprings ? !geometryBridge : nativeMeshActive) ||
                          slot.retiring || slot.meshIdentityPending ||
@@ -13558,8 +13771,8 @@ static void StopAllAnimations()
     int slotsToRetire[MAX_ANIMATION_SLOTS] = {};
     bool sceneCleanupNeeded = false;
     int retireCount = CollectActiveAnimationSlots(slotsToRetire, &sceneCleanupNeeded);
-    sceneCleanupNeeded |= g_nativeMeshActive.load(std::memory_order_acquire);
-    g_nativeMeshStopRequested.store(true, std::memory_order_release);
+    sceneCleanupNeeded |= AnyNativeMeshActive();
+    StopNativeMeshes();
     for (int i = 0; i < retireCount; i++)
     {
         RetireAnimationSlot(slotsToRetire[i]);
@@ -13592,7 +13805,7 @@ static void StopAllAnimations()
         // Natural scene passes can finish cleanup before queued wakes are read.
         // Queued wakes carry an instance token and own no DWM resources.
         const bool wakePending = g_sceneWakeReservation.load(std::memory_order_acquire) != 0;
-        bool rectActive = g_nativeMeshActive.load(std::memory_order_acquire);
+        bool rectActive = AnyNativeMeshActive();
         if (!hookUsers && !retainedProxies && !rectActive)
         {
             break;
@@ -13619,7 +13832,7 @@ static void StopAllAnimations()
         // Off-scene private calls are unsafe. Drop bookkeeping and intentionally
         // retain any unresolved DWM proxies instead of blocking unload forever.
         AbandonAnimationSlotsAfterSceneStall(L"cleanup timeout");
-        if (g_nativeMeshActive.load(std::memory_order_acquire))
+        if (AnyNativeMeshActive())
             Wh_Log(L"NATIVE RECTANGLE cleanup timed out; retaining DWM resources");
     }
     DisarmAnimationClock();
@@ -15322,9 +15535,7 @@ static DWORD WINAPI WindowEventThreadProc(LPVOID)
     {
         bool frameDue = false;
         DWORD waitTimeout = INFINITE;
-        if (g_nativeMeshActive.load(std::memory_order_acquire) &&
-            (g_nativeMeshStopRequested.load(std::memory_order_acquire) ||
-             g_nativeMeshSourcePending.load(std::memory_order_acquire)))
+        if (AnyNativeMeshActive(true))
         {
             ULONGLONG now = GetTickCount64();
             if (!nextNativeMeshWakeAt || now >= nextNativeMeshWakeAt)
@@ -15561,9 +15772,9 @@ static void LoadSettings()
         settings.rendererMode, g_meshWindowTransitionsReady.load(std::memory_order_acquire));
     g_coreBackdropEnabled.store(activeRenderer == RendererMode::Mesh && !g_mesh25Ready,
                                 std::memory_order_release);
-    if (activeRenderer != RendererMode::Mesh && g_nativeMeshActive.load(std::memory_order_acquire))
+    if (activeRenderer != RendererMode::Mesh && AnyNativeMeshActive())
     {
-        g_nativeMeshStopRequested.store(true, std::memory_order_release);
+        StopNativeMeshes();
         RequestDwmScenePass();
     }
     Wh_Log(L"Settings: "
@@ -15626,11 +15837,15 @@ BOOL Wh_ModInit()
         return FALSE;
     }
     g_unloading.store(false, std::memory_order_release);
-    g_nativeMeshLastAttemptHwnd = nullptr;
-    g_nativeMeshRetryAt = 0;
-    g_nativeMeshActive.store(false, std::memory_order_release);
-    g_nativeMeshStopRequested.store(false, std::memory_order_release);
-    g_nativeMeshHwnd.store(nullptr, std::memory_order_release);
+    for (auto& lane : g_meshLanes)
+    {
+        lane.lastAttemptHwnd = nullptr;
+        lane.retryAt = 0;
+        lane.active.store(false, std::memory_order_release);
+        lane.stopRequested.store(false, std::memory_order_release);
+        lane.sourcePending.store(false, std::memory_order_release);
+        lane.hwnd.store(nullptr, std::memory_order_release);
+    }
     g_dwmSceneWakeMessage =
         RegisterWindowMessageW(L"Windhawk.WobblyWindows.DwmSceneWake");
     if (g_dwmSceneWakeMessage == 0)
