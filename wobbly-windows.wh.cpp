@@ -2,7 +2,7 @@
 // @id              wobbly-windows
 // @name            Wobbly Windows
 // @description     The classic Compiz/KDE Plasma style Wobbly Windows effect for Windows 11!
-// @version         0.404
+// @version         0.405
 // @author          lalimatyus
 // @github          https://github.com/lalimatyus
 // @include         dwm.exe
@@ -106,10 +106,6 @@ the combined mod is not offered under GPLv2.
   $options:
   - "affine": "Affine (stable)"
   - "mesh": "Mesh Renderer (experimental)"
-
-- MeshDiagnosticComparison: false
-  $name: Mesh diagnostic comparison (B)
-  $description: Leave off for baseline A. After the animation stops, turn on to test drag alignment, limited desktop coverage and a smaller shadow margin on transient windows. Experimental Windows 11 24H2 and later.
 
 - AdvancedMode:
   - enable: false
@@ -564,7 +560,6 @@ static bool InitializeMesh25SourceObserver();
 static bool InitializeMesh25AcrylicBridge();
 bool g_mesh25AcrylicReady = false;
 bool g_meshDesktopCropOnly = false;
-std::atomic_bool g_meshDiagnosticComparison = false;
 NativeVisualSetOpacity_t g_nativeVisualSetOpacity = nullptr;
 void* g_nativeCapturedRepresentationVtable = nullptr;
 // Native listener interface with three verified no-op callbacks.
@@ -596,9 +591,6 @@ struct NativeMeshState
     double originalOpacity = 1.0;
     bool backdropSource = false;
     int sourcePadding = 0;
-    bool transientDiagnostic = false;
-    bool tightShadow = false;
-    ULONGLONG edgeLogAt = 0;
     HWND hwnd = nullptr;
     int width = 0;
     int height = 0;
@@ -6605,7 +6597,7 @@ struct Mesh25MaterialScope
     bool originValid = false;
     double deltaX = 0, deltaY = 0;
     bool sawDirect = false;
-    bool compare = false, aligned = false, expanded = false, fitted = false;
+    bool aligned = false, expanded = false, edgeCopies = false;
     double spill[4] = {}, finalSpill[4] = {};
 };
 thread_local Mesh25MaterialScope* g_mesh25MaterialScope = nullptr;
@@ -7202,8 +7194,8 @@ static void TraceMesh25Motion(const Mesh25MaterialScope& scope, long result)
     struct Counts
     {
         unsigned passes = 0, repeats = 0, targetChanges = 0, errors = 0;
-        unsigned trees = 0, graphs = 0, treated = 0, treatmentChanges = 0, inputs = 0, screen = 0;
-        unsigned samples = 0, shifted = 0, resets = 0, aligned = 0, expanded = 0, fitted = 0;
+        unsigned trees = 0, graphs = 0, treated = 0, treatmentChanges = 0, switches = 0, inputs = 0, screen = 0;
+        unsigned samples = 0, shifted = 0, resets = 0, aligned = 0, expanded = 0, edgeCopies = 0;
         double peakX = 0, peakY = 0, spill[4] = {}, finalSpill[4] = {};
     };
     struct History
@@ -7211,16 +7203,15 @@ static void TraceMesh25Motion(const Mesh25MaterialScope& scope, long result)
         ULONGLONG epoch = 0, revision = 0, lastLog = 0;
         std::uint64_t key = 0;
         uintptr_t target = 0;
-        bool treated = false, shifted = false, compare = false;
+        bool treated = false, shifted = false;
         Counts counts;
     };
     static thread_local History h{};
-    if (h.epoch != scope.epoch || h.key != scope.key || h.compare != scope.compare)
+    if (h.epoch != scope.epoch || h.key != scope.key)
     {
         h = {};
         h.epoch = scope.epoch;
         h.key = scope.key;
-        h.compare = scope.compare;
     }
     auto& c = h.counts;
     const auto target = reinterpret_cast<uintptr_t>(scope.target);
@@ -7230,6 +7221,8 @@ static void TraceMesh25Motion(const Mesh25MaterialScope& scope, long result)
         c.targetChanges += target != h.target;
         c.treatmentChanges += h.treated != (f->treatments != 0);
     }
+    else if (h.revision && scope.revision > h.revision)
+        c.switches += h.treated != (f->treatments != 0);
     h.revision = scope.revision;
     h.target = target;
     h.treated = f->treatments != 0;
@@ -7245,7 +7238,7 @@ static void TraceMesh25Motion(const Mesh25MaterialScope& scope, long result)
         ++c.samples;
         c.expanded += scope.expanded;
         c.aligned += scope.aligned;
-        c.fitted += scope.fitted;
+        c.edgeCopies += scope.edgeCopies;
         const double x = std::abs(scope.deltaX), y = std::abs(scope.deltaY);
         const bool shifted = x > 1 || y > 1;
         c.shifted += shifted;
@@ -7260,18 +7253,18 @@ static void TraceMesh25Motion(const Mesh25MaterialScope& scope, long result)
         }
     }
     const auto now = GetTickCount64();
-    if (h.lastLog && now - h.lastLog < 400) return;
+    if (h.lastLog && now - h.lastLog < 750) return;
     h.lastLog = now;
     const auto hwnd = g_coreMaterialTargetHwnd.load(std::memory_order_acquire);
-    Wh_Log(L"MESH REPLAY: HWND=%p mode=%s thread=%lu rev=%llu passes=%u repeats=%u targetChanges=%u "
-           L"trees=%u graphs=%u treated=%u treatmentChanges=%u inputs=%u screen=%u errors=%u",
-           hwnd, scope.compare ? L"B" : L"A", GetCurrentThreadId(), h.revision, c.passes, c.repeats, c.targetChanges,
-           c.trees, c.graphs, c.treated, c.treatmentChanges, c.inputs, c.screen, c.errors);
+    Wh_Log(L"MESH REPLAY: HWND=%p thread=%lu rev=%llu passes=%u repeats=%u targetChanges=%u "
+           L"trees=%u graphs=%u treated=%u treatmentChanges=%u revisionSwitches=%u inputs=%u screen=%u errors=%u",
+           hwnd, GetCurrentThreadId(), h.revision, c.passes, c.repeats, c.targetChanges,
+           c.trees, c.graphs, c.treated, c.treatmentChanges, c.switches, c.inputs, c.screen, c.errors);
     if (c.samples)
-        Wh_Log(L"MESH DRIFT: HWND=%p mode=%s cropOnly=%d samples=%u expanded=%u shifted=%u resets=%u "
-               L"peakXY=(%.1f,%.1f) aligned=%u fitted=%u spillLTRB=(%.1f,%.1f,%.1f,%.1f) finalLTRB=(%.1f,%.1f,%.1f,%.1f)",
-               hwnd, scope.compare ? L"B" : L"A", g_meshDesktopCropOnly, c.samples, c.expanded, c.shifted, c.resets,
-               c.peakX, c.peakY, c.aligned, c.fitted, c.spill[0], c.spill[1], c.spill[2], c.spill[3],
+        Wh_Log(L"MESH DRIFT: HWND=%p cropOnly=%d samples=%u expanded=%u shifted=%u resets=%u "
+               L"rawPeakXY=(%.1f,%.1f) aligned=%u edgeCopies=%u spillLTRB=(%.1f,%.1f,%.1f,%.1f) finalLTRB=(%.1f,%.1f,%.1f,%.1f)",
+               hwnd, g_meshDesktopCropOnly, c.samples, c.expanded, c.shifted, c.resets,
+               c.peakX, c.peakY, c.aligned, c.edgeCopies, c.spill[0], c.spill[1], c.spill[2], c.spill[3],
                c.finalSpill[0], c.finalSpill[1], c.finalSpill[2], c.finalSpill[3]);
     c = {};
 }
@@ -7315,7 +7308,6 @@ static long WithMesh25BackdropFrame(void* image, Mesh25MaterialScope& scope, Ren
         scope.revision = proof.revision;
         scope.dragging = proof.dragging;
         scope.visualOffset = proof.visualOffset;
-        scope.compare = g_meshDiagnosticComparison.load(std::memory_order_relaxed);
     }
     const long result = render();
     TraceMesh25Motion(scope, result);
@@ -7894,7 +7886,7 @@ struct Mesh25BackdropWarp
     double rawX = 0, rawY = 0, usedX = 0, usedY = 0;
     double scaleX = 0, scaleY = 0;
     bool aligned = false;
-    bool fitted = false;
+    bool edgeCopies = false;
     double spill[4] = {}, finalSpill[4] = {};
 };
 
@@ -8039,7 +8031,7 @@ static bool PlanMesh25BackdropWarp(const Mesh25MaterialScope& scope, const void*
     // A matched drag proof owns the position of this exact mesh submission.
     // Never mix an expanded capture with a later scene or cursor position.
     warp.aligned = coverage ? coverage->aligned :
-        scope.compare && scope.dragging && !scope.directInput && scope.revision &&
+        scope.dragging && scope.revision && (!scope.directInput || scope.validatedTree) &&
         std::abs(warp.rawX - scope.visualOffset.x) <= frame->columns[kCoreMeshSide - 1] &&
         std::abs(warp.rawY - scope.visualOffset.y) <= frame->rows[kCoreMeshSide - 1];
     warp.usedX = coverage ? coverage->offsetX : warp.aligned ? scope.visualOffset.x : warp.rawX;
@@ -8083,7 +8075,7 @@ static bool PlanMesh25BackdropWarp(const Mesh25MaterialScope& scope, const void*
             warp.sampling[index] = {static_cast<float>(values[0]), static_cast<float>(values[1]),
                 static_cast<float>(values[2]), static_cast<float>(values[3]), static_cast<float>(tx), static_cast<float>(ty)};
         }
-    if (coverage && scope.dragging && !(scope.compare ? scope.directInput : scope.sawDirect))
+    if (coverage && scope.dragging && !scope.directInput)
         CoalesceMesh25BackdropRows(warp, scaleX, scaleY);
     warp.ready = true;
     return true;
@@ -8332,13 +8324,23 @@ static bool DrawMesh25BackdropBitmap(Mesh25MaterialScope& scope, const CoreResou
     return result;
 }
 
-// Compare the projected patch corners against the valid image, not its
-// backing allocation. Dimensions in this report are desktop pixels.
-static void CheckMesh25Coverage(const Mesh25MaterialScope& scope, Mesh25BackdropWarp& warp,
-                                const CoreMaterialInputMetadata& metadata, unsigned factorX,
-                                unsigned factorY, bool filtered, bool expanded)
+// Work in the filtered image's pixel grid. Preserve the desktop coordinates
+// of every interior sample. Only the missing strips need new pixels.
+struct Mesh25EdgePlan
 {
-    if (!scope.dragging || !warp.count || !(warp.scaleX > 0 && warp.scaleY > 0)) return;
+    CoreBackdropRect patches[9]{};
+    CoreBackdropAffine samples[9]{};
+    CoreMaterialSizeF size{};
+    unsigned count = 0;
+    float dx = 0, dy = 0;
+};
+
+static bool PlanMesh25Edges(Mesh25BackdropWarp& warp, const CoreMaterialInputMetadata& metadata,
+                            unsigned factorX, unsigned factorY, bool filtered, size_t budget,
+                            Mesh25EdgePlan& plan)
+{
+    if (!warp.ready || !warp.count || !factorX || !factorY || !(warp.scaleX > 0 && warp.scaleY > 0))
+        return false;
     const auto& view = metadata.bounds;
     const double x0 = filtered ? 0 : view[0], y0 = filtered ? 0 : view[1];
     const double x1 = x0 + double(view[2] - view[0]) / factorX;
@@ -8355,45 +8357,54 @@ static void CheckMesh25Coverage(const Mesh25MaterialScope& scope, Mesh25Backdrop
             r = std::max(r, x); b = std::max(b, y);
         }
     }
-    const auto measure = [&](double* spill)
+    if (!std::isfinite(l) || !std::isfinite(t) || !std::isfinite(r) || !std::isfinite(b) ||
+        !(l < r && t < b)) return false;
+    const double extent[] = {x0-l, y0-t, r-x1, b-y1};
+    for (unsigned i = 0; i < 4; ++i)
+        warp.finalSpill[i] = warp.spill[i] = std::max(0.0, extent[i]) / (i % 2 ? warp.scaleY : warp.scaleX);
+
+    // A ceil-sized filter target may end in a partially sampled texel.
+    // Keep that texel out of the donor strip, especially at fractional DPI.
+    const double xEnd = x0 + std::floor(x1-x0), yEnd = y0 + std::floor(y1-y0);
+    if (!budget || xEnd-x0 < 2 || yEnd-y0 < 2 ||
+        (l >= x0 && t >= y0 && r <= xEnd && b <= yEnd)) return false;
+
+    const double left = std::floor(l) - 1, top = std::floor(t) - 1;
+    const double width = std::ceil(r) + 1 - left, height = std::ceil(b) + 1 - top;
+    if (width > 2048 || height > 2048 || width * height > budget ||
+        std::abs(left) > 16384 || std::abs(top) > 16384) return false;
+
+    struct Axis { float cuts[4], scale[3], origin[3]; };
+    const auto axis = [](double start, double end, double offset, double length)
     {
-        spill[0] = std::max(spill[0], (x0-l) / warp.scaleX);
-        spill[1] = std::max(spill[1], (y0-t) / warp.scaleY);
-        spill[2] = std::max(spill[2], (r-x1) / warp.scaleX);
-        spill[3] = std::max(spill[3], (b-y1) / warp.scaleY);
-    };
-    measure(warp.spill);
-    // Crop-only builds cannot fetch additional desktop pixels. B tests a
-    // single bounded fit per axis across all tiles, without resizing the mesh.
-    if (g_meshDesktopCropOnly && !expanded && warp.aligned && !scope.directInput)
-    {
-        const auto fit = [](double lo, double hi, double start, double end, double& scale, double& shift)
+        Axis a{};
+        a.cuts[1] = float(std::clamp(start-offset, 0.0, length));
+        a.cuts[2] = float(std::clamp(end-offset, 0.0, length));
+        a.cuts[3] = float(length);
+        a.scale[1] = 1;
+        a.origin[1] = float(offset);
+        // Positive slopes keep the sampling matrices invertible even in corners.
+        for (unsigned i : {0u, 2u})
         {
-            if (hi <= lo || end - start < 4 || (lo >= start && hi <= end)) return;
-            const double guard = std::min(0.5, std::max(start - lo, hi - end));
-            const double ratio = std::min(1.0, (end - start - 2*guard) / (hi - lo));
-            if (ratio < 0.5) return;
-            scale = ratio;
-            shift = std::clamp(0.0, start + guard - lo*ratio,
-                               std::max(start + guard - lo*ratio, end - guard - hi*ratio));
-        };
-        double sx = 1, sy = 1, dx = 0, dy = 0;
-        fit(l, r, x0, x1, sx, dx);
-        fit(t, b, y0, y1, sy, dy);
-        if (sx != 1 || sy != 1 || dx != 0 || dy != 0)
-        {
-            for (unsigned i = 0; i < warp.count; ++i)
-            {
-                auto& m = warp.sampling[i];
-                m.m11 *= sx; m.m21 *= sx; m.dx = float(m.dx*sx + dx);
-                m.m12 *= sy; m.m22 *= sy; m.dy = float(m.dy*sy + dy);
-            }
-            l = l*sx + dx; r = r*sx + dx;
-            t = t*sy + dy; b = b*sy + dy;
-            warp.fitted = true;
+            const float size = a.cuts[i+1] - a.cuts[i];
+            if (size <= 0) continue;
+            a.scale[i] = 0.5f / std::max(size, 0.5f);
+            a.origin[i] = float(i ? end - 1 : start + 0.5) - a.cuts[i]*a.scale[i];
         }
+        return a;
+    };
+    const auto x = axis(x0, xEnd, left, width), y = axis(y0, yEnd, top, height);
+    plan = {};
+    plan.size = {float(width), float(height)};
+    plan.dx = float(-left);
+    plan.dy = float(-top);
+    for (unsigned j = 0; j < 3; ++j) for (unsigned i = 0; i < 3; ++i)
+    {
+        if (x.cuts[i] >= x.cuts[i+1] || y.cuts[j] >= y.cuts[j+1]) continue;
+        plan.patches[plan.count] = {x.cuts[i], y.cuts[j], x.cuts[i+1], y.cuts[j+1]};
+        plan.samples[plan.count++] = {x.scale[i], 0, 0, y.scale[j], x.origin[i], y.origin[j]};
     }
-    measure(warp.finalSpill);
+    return plan.count != 0;
 }
 
 static bool TryRenderMesh25Backdrop(Mesh25MaterialScope& scope, void* captured, void* desktop,
@@ -8479,11 +8490,39 @@ static bool TryRenderMesh25Backdrop(Mesh25MaterialScope& scope, void* captured, 
         if (valid) scope.stage = L"ScreenSpaceMapping";
         if (valid && PlanMesh25BackdropWarp(scope, captured, desktop, metadata, allocation, size, factorX, factorY, plan.count != 0, warp, coverage))
         {
-            CheckMesh25Coverage(scope, warp, metadata, factorX, factorY, plan.count != 0, coverage != nullptr);
-            scope.stage = L"ScreenSpaceRender";
-            bound = DrawMesh25BackdropBitmap(scope, tag, display, size, domain, input,
-                warp.rectangles, warp.sampling, warp.count, source, rendered);
-            if (bound) scope.backdropTiles += warp.count;
+            Mesh25BitmapInput padded;
+            Mesh25EdgePlan edge;
+            const bool limited = !coverage && (g_meshDesktopCropOnly || scope.directInput);
+            const size_t remaining = limited ? std::min(kCoreBackdropFilterPixels - chainPixels,
+                                                       frameLimit - scope.filterWork) : 0;
+            if ((scope.dragging || limited) && PlanMesh25Edges(warp, metadata, factorX, factorY,
+                                                            plan.count != 0, remaining, edge))
+            {
+                scope.stage = L"ScreenSpaceEdges";
+                const size_t pixels = size_t(edge.size.width) * size_t(edge.size.height);
+                scope.filterWork += pixels;
+                scope.backdropPixels = std::max(scope.backdropPixels, chainPixels + pixels);
+                valid = DrawMesh25BackdropBitmap(scope, tag, display, edge.size, edge.size, input,
+                    edge.patches, edge.samples, edge.count, source, padded);
+                if (valid)
+                {
+                    input = padded.input;
+                    for (unsigned i = 0; i < warp.count; ++i)
+                    {
+                        warp.sampling[i].dx += edge.dx;
+                        warp.sampling[i].dy += edge.dy;
+                    }
+                    warp.edgeCopies = true;
+                    for (auto& spill : warp.finalSpill) spill = 0;
+                }
+            }
+            if (valid)
+            {
+                scope.stage = L"ScreenSpaceRender";
+                bound = DrawMesh25BackdropBitmap(scope, tag, display, size, domain, input,
+                    warp.rectangles, warp.sampling, warp.count, source, rendered);
+                if (bound) scope.backdropTiles += warp.count;
+            }
         }
         g_mesh25OptionsPop(scope.graphContext, true);
         Mesh25BackdropState after;
@@ -8503,7 +8542,7 @@ static bool TryRenderMesh25Backdrop(Mesh25MaterialScope& scope, void* captured, 
             scope.originValid = true;
             scope.aligned |= warp.aligned;
             scope.expanded |= coverage != nullptr;
-            scope.fitted |= warp.fitted;
+            scope.edgeCopies |= warp.edgeCopies;
             for (unsigned i = 0; i < 4; ++i)
             {
                 scope.spill[i] = std::max(scope.spill[i], warp.spill[i]);
@@ -8588,12 +8627,14 @@ static void* __cdecl Mesh25EffectInputHook(void* image, void* output)
     if (result != output || !output || !scope || !scope->context || g_mesh25MaterialInCall ||
         !IsMesh25MaterialCurrent(*scope) || ReadPointerMember(image, 0) != g_mesh25BackdropResourceVtable)
         return result;
-    // The full window and its inset treatment arrive at different rates.
-    // Avoid mixing a warped cache entry with an unmodified one on the next draw.
-    if (!scope->graphContext && scope->key == g_meshTransientKey.load(std::memory_order_acquire))
+    // A cached transient brush sometimes asks outside RenderSubgraphs.
+    // Use only the current verified draw and a freshly identified desktop input.
+    const bool transient = !scope->graphContext &&
+        scope->key == g_meshTransientKey.load(std::memory_order_acquire);
+    if (transient)
     {
         if (g_meshMaterialFrameTrace) ++g_meshMaterialFrameTrace->treatments;
-        return result;
+        if (!scope->revision || !scope->validatedTree || !scope->frame) return result;
     }
     auto* trace = g_meshMaterialFrameTrace;
     if (trace) { ++trace->callbacks; trace->fallback = L"DesktopSource"; }
@@ -8616,6 +8657,11 @@ static void* __cdecl Mesh25EffectInputHook(void* image, void* output)
         }
     } native;
     Mesh25InputDomain domain(*scope, image);
+    if (transient && !domain.installed)
+    {
+        if (trace) trace->fallback = L"TransientDomain";
+        return result;
+    }
     if (trace && domain.installed) ++trace->direct;
     scope->stage = L"DesktopBitmap";
     // The effect can run on a nested target with different render parameters.
@@ -8627,7 +8673,7 @@ static void* __cdecl Mesh25EffectInputHook(void* image, void* output)
         target = g_mesh25TargetInfo(static_cast<const BYTE*>(scope->context) + 0x18);
         if (!IsReadableMemory(target, 24)) return result;
     }
-    bool valid = !g_meshDesktopCropOnly && g_mesh25BackdropValid(source, target);
+    bool valid = !transient && !g_meshDesktopCropOnly && g_mesh25BackdropValid(source, target);
     const bool requireIdentity = g_meshDesktopCropOnly || (domain.installed && !valid);
     // A caption and body can own different desktop images in the same pass.
     const auto identity = reinterpret_cast<uintptr_t>(source);
@@ -9799,56 +9845,12 @@ static void SelectNativeMeshMaterial(void* image, void* sourceProxy, HWND hwnd, 
         FAILED(g_dwmGetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &material, sizeof(material))))
         material = -1;
     const bool cropOnly = modern && g_meshDesktopCropOnly;
-    const bool cached = material == DWMSBT_TRANSIENTWINDOW && !cropOnly;
-    const bool needsCrop = cropOnly && (material == DWMSBT_NONE || material == DWMSBT_TRANSIENTWINDOW);
-    // A cached transient treatment has no live input callback to request a
-    // refresh. Invalidate once per verified geometry, including edge replays.
-    const bool refreshOnDraw = needsCrop || (modern && cached);
-    SetCoreMaterialTarget(image, sourceProxy, hwnd, modern, cached, refreshOnDraw);
+    const bool transient = material == DWMSBT_TRANSIENTWINDOW;
+    const bool refreshOnDraw = (modern && transient) || (cropOnly && material == DWMSBT_NONE);
+    SetCoreMaterialTarget(image, sourceProxy, hwnd, modern, transient, refreshOnDraw);
     Wh_Log(L"MESH MATERIAL SYNC: HWND=%p systemBackdrop=%d mode=%s refreshOnDraw=%d", hwnd, material,
-           cached ? L"native-treatment" : needsCrop ? L"desktop-crop" : L"live-graph", refreshOnDraw);
-}
-
-// Only query the monitor on the scene thread. Negative distances are outside.
-static void LogMesh25Edge(NativeMeshState& state, const RECT& window, POINT offset,
-                          ULONGLONG revision, const Vec2* control)
-{
-    const auto now = GetTickCount64();
-    if (state.edgeLogAt && now - state.edgeLogAt < 200) return;
-    state.edgeLogAt = now;
-    ScopedDpiContext coordinates(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    MONITORINFO info = {};
-    info.cbSize = sizeof(info);
-    if (!coordinates.valid() || !GetMonitorInfoW(MonitorFromRect(&window, MONITOR_DEFAULTTONEAREST), &info)) return;
-    const auto& m = info.rcMonitor;
-    const auto& w = info.rcWork;
-    // Position of the outer ring of the 20x20 surface, without the shadow.
-    double l = 1e30, t = 1e30, r = -1e30, b = -1e30;
-    for (unsigned j = 0; j <= NATIVE_MESH_CELLS; ++j)
-    {
-        double basis[4];
-        CalculateNativeMeshBasis(double(j) / NATIVE_MESH_CELLS, basis);
-        for (unsigned side : {0u, 3u})
-        {
-            Vec2 row = {}, col = {};
-            for (unsigned k = 0; k < 4; ++k)
-            {
-                const auto& a = control[side*4 + k];
-                const auto& z = control[k*4 + side];
-                row.x += basis[k]*a.x; row.y += basis[k]*a.y;
-                col.x += basis[k]*z.x; col.y += basis[k]*z.y;
-            }
-            l = std::min({l, row.x, col.x}); t = std::min({t, row.y, col.y});
-            r = std::max({r, row.x, col.x}); b = std::max({b, row.y, col.y});
-        }
-    }
-    Wh_Log(L"MESH EDGE: HWND=%p mode=%s physics=%llu screenLTRB=(%ld,%ld,%ld,%ld) "
-           L"workLTRB=(%ld,%ld,%ld,%ld) meshLTRB=(%.1f,%.1f,%.1f,%.1f) padding=%d visualMinusWindow=(%ld,%ld) hidden=%d",
-           state.hwnd, state.tightShadow ? L"B" : L"A", revision,
-           window.left-m.left, window.top-m.top, m.right-window.right, m.bottom-window.bottom,
-           window.left-w.left, window.top-w.top, w.right-window.right, w.bottom-window.bottom,
-           offset.x+l-m.left, offset.y+t-m.top, m.right-offset.x-r, m.bottom-offset.y-b,
-           state.sourcePadding, offset.x-window.left, offset.y-window.top, state.originalHidden);
+           transient ? (modern ? L"transient-desktop" : L"native-treatment") :
+           refreshOnDraw ? L"desktop-crop" : L"live-graph", refreshOnDraw);
 }
 
 static void UpdateNativeVertexMesh(NativeMeshState& state, const RECT* sourceBounds,
@@ -9923,8 +9925,6 @@ static void UpdateNativeVertexMesh(NativeMeshState& state, const RECT* sourceBou
         control[i] = {(point.basePosition.x + dx) * scaleX + windowOffset.x,
                       (point.basePosition.y + dy) * scaleY + windowOffset.y};
     }
-    if (state.transientDiagnostic && sourceBounds && visualOffset && physics.dragging && !physics.resizing)
-        LogMesh25Edge(state, *sourceBounds, *visualOffset, revision, control);
     const long result = UploadNativeMeshVertices(state.mesh, state.uses25H2Capture,
         control, state.width, state.height, state.sourcePadding, state.uses25H2Capture ? state.materialKey : 0,
         physics.dragging && !physics.resizing && !geometrySprings ? visualOffset : nullptr);
@@ -10196,7 +10196,6 @@ static void MaintainNativeMesh()
             UpdateNativeVertexMesh(state, nullptr, state.uses25H2Capture ? &visualOffset : nullptr);
             return;
         }
-        if (state.tightShadow) padding = std::min(padding, 16);
         if ((width != state.width || height != state.height) &&
             std::abs(width - state.width) <= 1 && std::abs(height - state.height) <= 1)
         {
@@ -10657,12 +10656,6 @@ static void CreateMesh25Source(HWND hwnd, ULONGLONG generation, void* windowData
     void* parent = ReadPointerMember(collection, 0);
 
     NativeMeshState pending = {};
-    int treatment = -1;
-    pending.transientDiagnostic = g_dwmGetWindowAttribute &&
-        SUCCEEDED(g_dwmGetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &treatment, sizeof(treatment))) &&
-        treatment == DWMSBT_TRANSIENTWINDOW;
-    pending.tightShadow = pending.transientDiagnostic && g_meshDiagnosticComparison.load(std::memory_order_relaxed);
-    if (pending.tightShadow) padding = std::min(padding, 16);
     pending.uses25H2Capture = true;
     pending.root = topLevelWindow;
     pending.sourceProxy = captureTarget;
@@ -15545,10 +15538,6 @@ static void LoadSettings()
     std::wstring_view rendererValue(rendererSetting.get());
     settings.rendererMode = rendererValue == L"mesh" || rendererValue.starts_with(L"mesh-")
                                 ? RendererMode::Mesh : RendererMode::Affine;
-    const bool compare = Wh_GetIntSetting(L"MeshDiagnosticComparison") != 0;
-    g_meshDiagnosticComparison.store(compare, std::memory_order_relaxed);
-    if (settings.rendererMode == RendererMode::Mesh)
-        Wh_Log(L"MESH DIAGNOSTIC: mode=%s", compare ? L"B" : L"A");
     bool advancedMode = Wh_GetIntSetting(L"AdvancedMode.enable") != 0;
     settings.resizeWobbleEnabled = Wh_GetIntSetting(L"EnableResizeWobble") != 0;
     settings.windowStateWobbleEnabled =
