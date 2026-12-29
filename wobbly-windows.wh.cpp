@@ -2,7 +2,7 @@
 // @id              wobbly-windows
 // @name            Wobbly Windows
 // @description     The classic Compiz/KDE Plasma style Wobbly Windows effect for Windows 11!
-// @version         0.406
+// @version         0.407
 // @author          lalimatyus
 // @github          https://github.com/lalimatyus
 // @include         dwm.exe
@@ -6736,6 +6736,8 @@ struct Mesh25MaterialScope
     bool originValid = false;
     double deltaX = 0, deltaY = 0;
     bool sawDirect = false;
+    long desktopResult = E_PENDING;
+    bool desktopBitmap = false;
     bool aligned = false, expanded = false, edgeCopies = false;
     double spill[4] = {}, finalSpill[4] = {};
 };
@@ -6761,7 +6763,7 @@ static void LogMesh25Material(const Mesh25MaterialScope& scope)
         CurrentMeshMaterial().materialLoggedEpoch.store(scope.epoch, std::memory_order_relaxed);
         CurrentMeshMaterial().materialLogAt.store(now, std::memory_order_relaxed);
         Wh_Log(L"MESH 25H2 ACRYLIC: HWND=%p bound=%d stage=%s attempts=%u validations=%u "
-               L"screenStage=%s frame=%d direct=%d graph=%.1fx%.1f passes=%u pixels=%llu interpolation=%u screenResult=0x%08X capture=%.0fx%.0f captureStage=%s sourcePixels=%llu output=%.0fx%.0f tiles=%u dragging=%d originValid=%d originDelta=(%.1f,%.1f)",
+               L"screenStage=%s frame=%d direct=%d graph=%.1fx%.1f passes=%u pixels=%llu interpolation=%u screenResult=0x%08X capture=%.0fx%.0f captureStage=%s sourcePixels=%llu output=%.0fx%.0f tiles=%u dragging=%d originValid=%d originDelta=(%.1f,%.1f) desktopResult=0x%08X bitmap=%d",
                CurrentMeshMaterial().targetHwnd.load(std::memory_order_acquire),
                scope.bound, scope.stage, scope.attempts, scope.validations, scope.screenStage,
                scope.geometryReady, scope.sawDirect, scope.backdropGraphSize.width, scope.backdropGraphSize.height, scope.backdropPasses,
@@ -6769,7 +6771,8 @@ static void LogMesh25Material(const Mesh25MaterialScope& scope)
                static_cast<unsigned>(scope.backdropResult), scope.backdropCaptureSize.width, scope.backdropCaptureSize.height,
                scope.backdropCaptureStage, static_cast<unsigned long long>(scope.backdropSourcePixels),
                scope.backdropRenderSize.width, scope.backdropRenderSize.height, scope.backdropTiles,
-               scope.dragging, scope.originValid, scope.deltaX, scope.deltaY);
+               scope.dragging, scope.originValid, scope.deltaX, scope.deltaY,
+               static_cast<unsigned>(scope.desktopResult), scope.desktopBitmap);
     }
 }
 
@@ -7860,8 +7863,9 @@ static bool ReadMesh25VisualPath(const void* path, uintptr_t& first, uintptr_t& 
         last - first <= 32 * 16 && IsReadableMemory(reinterpret_cast<void*>(first), last - first);
 }
 
-static void* FindMesh25DesktopBackdrop(void* context, const void* image)
+static void* FindMesh25DesktopBackdrop(void* context, const void* image, const wchar_t*& stage)
 {
+    stage = L"DesktopPath";
     uintptr_t first = 0, last = 0, imageFirst = 0, imageLast = 0;
     const void* path = ReadPointerMember(context, 0x1F20);
     if (!ReadMesh25VisualPath(path, first, last) ||
@@ -7869,15 +7873,18 @@ static void* FindMesh25DesktopBackdrop(void* context, const void* image)
         last - first != imageLast - imageFirst ||
         std::memcmp(reinterpret_cast<void*>(first), reinterpret_cast<void*>(imageFirst), last - first))
         return nullptr;
+    stage = L"DesktopOwner";
     void* visual = ReadPointerMember(context, 0xC90);
     if (!visual) return nullptr;
     const auto* data = static_cast<const BYTE*>(visual) + 0x148;
     if (ReadPointerMember(data, 0) != g_mesh25DesktopDataVtable) return nullptr;
+    stage = L"DesktopList";
     const auto begin = reinterpret_cast<uintptr_t>(ReadPointerMember(data, 0x90));
     const auto end = reinterpret_cast<uintptr_t>(ReadPointerMember(data, 0x98));
     if (!begin || end < begin || (end - begin) % sizeof(void*) ||
         end - begin > 32 * sizeof(void*) ||
         !IsReadableMemory(reinterpret_cast<void*>(begin), end - begin)) return nullptr;
+    stage = L"DesktopNoMatch";
     void* selected = nullptr;
     for (auto entry = begin; entry < end; entry += sizeof(void*))
     {
@@ -7887,9 +7894,10 @@ static void* FindMesh25DesktopBackdrop(void* context, const void* image)
         void* tree = ReadPointerMember(reinterpret_cast<void*>(last - 8), 0);
         if (ReadPointerMember(tree, 0) != g_mesh25DesktopTreeVtable ||
             g_mesh25FindTreeData(visual, tree) != data) continue;
-        if (selected && selected != candidate) return nullptr;
+        if (selected && selected != candidate) { stage = L"DesktopAmbiguous"; return nullptr; }
         selected = candidate;
     }
+    if (selected) stage = L"DesktopSource";
     return selected;
 }
 
@@ -8186,6 +8194,7 @@ struct Mesh25BackdropCapture
     double offsetX = 0, offsetY = 0;
     double rawX = 0, rawY = 0;
     bool aligned = false;
+    bool stale = false;
 };
 
 static bool PlanMesh25BackdropWarp(const Mesh25MaterialScope& scope, const void* captured,
@@ -8321,10 +8330,20 @@ static bool PlanMesh25BackdropCapture(const Mesh25MaterialScope& scope, const vo
                     (m.m12*x + m.m22*y + m.dy - metadata.bounds[1]) * height/pixelsY + source.bounds.top);
     }
     if (!(left < right && top < bottom)) return false;
-    // The native bitmap is sufficient if every patch samples inside it.
-    // Include a filter footprint and keep the padded path at exposed edges.
+    // A restore can leave the maximized desktop image valid but too large.
+    // Compare the active view, not the backing allocation (often pooled).
     constexpr double tap = 8.0;
-    plan.covered = input && left >= source.bounds.left + tap && top >= source.bounds.top + tap &&
+    const double frameW = scope.frame->columns[kCoreMeshSide - 1];
+    const double frameH = scope.frame->rows[kCoreMeshSide - 1];
+    plan.stale = input && (std::max(width, pixelsX) > frameW + 2 ||
+                           std::max(height, pixelsY) > frameH + 2);
+    // Refresh a full-size body on verified windowed drags even if the old
+    // bitmap has already been relabelled with the new window dimensions.
+    const double bodyW = double(domain.width) * draw[0], bodyH = double(domain.height) * draw[5];
+    const bool liveBody = scope.dragging && warp.aligned && bodyW >= 128 && bodyH >= 128 &&
+        std::max(bodyW, bodyH) <= 2560 && right-left >= 0.9*bodyW && bottom-top >= 0.9*bodyH;
+    plan.covered = input && !plan.stale && !liveBody &&
+        left >= source.bounds.left + tap && top >= source.bounds.top + tap &&
         right <= source.bounds.right - tap && bottom <= source.bounds.bottom - tap;
     // The projected patch corners already enclose the deformed material.
     // Keep the larger guard for transitions, resizing and large captures.
@@ -8560,32 +8579,29 @@ static bool PlanMesh25Edges(Mesh25BackdropWarp& warp, const CoreMaterialInputMet
     if (width > 2048 || height > 2048 || width * height > budget ||
         std::abs(left) > 16384 || std::abs(top) > 16384) return false;
 
-    // Keep the real crop 1:1. Mirror at its texel boundaries, then
-    // reduce detail farther out. Both joins stay fixed as the mesh moves.
+    // Preserve 1:1 sampling in the interior. Stretch the outermost texels
+    // into the overscan without reflecting a second image of the desktop.
     struct Axis { float cuts[6], scale[5], origin[5]; };
     const auto axis = [](double start, double end, double offset, double length)
     {
         Axis a{};
-        const double span = end - start;
-        const double band = std::clamp(std::floor(span / 8), 1.0, 12.0);
-        const double tail = std::min(2 * band, span - band - 0.5);
+        const double band = std::clamp(std::floor((end - start) / 3), 1.0, 8.0);
         const double lo = start - offset, hi = end - offset;
-        const double cuts[] = {0, lo - band, lo, hi, hi + band, length};
+        const double before = lo > 0 ? std::clamp(lo, 1.0, band) : 0;
+        const double after = hi < length ? std::clamp(length - hi, 1.0, band) : 0;
+        const double cuts[] = {0, lo, lo + before, hi - after, hi, length};
+        const double uv[] = {start + 0.5, start + (0.5 + before) / 2, start + before,
+                             end - after, end - (0.5 + after) / 2, end - 0.5};
         for (unsigned i = 0; i < 6; ++i)
             a.cuts[i] = float(std::clamp(cuts[i], 0.0, length));
         a.scale[2] = 1;
         a.origin[2] = float(offset);
-        a.scale[1] = a.scale[3] = -1;
-        a.origin[1] = float(start + lo);
-        a.origin[3] = float(end + hi);
-        for (unsigned i : {0u, 4u})
+        for (unsigned i : {0u, 1u, 3u, 4u})
         {
-            const double join = i ? hi + band : lo - band;
-            const double distance = i ? length - join : join;
-            if (distance <= 0) continue;
-            const double rate = std::min(0.5, tail / distance);
-            a.scale[i] = float(-rate);
-            a.origin[i] = float((i ? end - band : start + band) + rate * join);
+            if (a.cuts[i] >= a.cuts[i+1]) continue;
+            const double rate = (uv[i+1] - uv[i]) / (cuts[i+1] - cuts[i]);
+            a.scale[i] = float(rate);
+            a.origin[i] = float(uv[i] - rate * cuts[i]);
         }
         return a;
     };
@@ -8836,8 +8852,12 @@ static void* __cdecl Mesh25EffectInputHook(void* image, void* output)
     if (trace) { ++trace->callbacks; trace->fallback = L"DesktopSource"; }
     CurrentMeshMaterial().backdropSeen.store(true, std::memory_order_release);
     scope->stage = L"DesktopSource";
-    void* source = FindMesh25DesktopBackdrop(scope->context, image);
-    if (!source || !scope->target) return result;
+    void* source = FindMesh25DesktopBackdrop(scope->context, image, scope->stage);
+    if (!source || !scope->target)
+    {
+        if (trace) trace->fallback = scope->stage;
+        return result;
+    }
     struct NativeInput
     {
         alignas(16) BYTE input[0x70] = {};
@@ -8876,11 +8896,15 @@ static void* __cdecl Mesh25EffectInputHook(void* image, void* output)
     // A transient brush may ask twice for the same desktop in one draw.
     // Revalidate the second request instead of switching to the unwarped input.
     const bool repeat = transient && scope->firstDirectBound && scope->attempts == 1;
+    bool attempted = false;
     if (!valid && scope->attempts < 2 && (identity != scope->firstAttempt || repeat))
     {
         if (!scope->attempts) scope->firstAttempt = identity;
         ++scope->attempts;
         const long realized = g_mesh25ImageRealizeOriginal(source, target, &native.bitmap);
+        attempted = true;
+        scope->desktopResult = realized;
+        scope->desktopBitmap = native.bitmap != nullptr;
         valid = realized >= 0 && native.bitmap &&
             (requireIdentity || g_mesh25BackdropValid(source, target));
     }
@@ -8892,15 +8916,20 @@ static void* __cdecl Mesh25EffectInputHook(void* image, void* output)
         Mesh25BackdropCapture coverage;
         Mesh25OwnedBackdrop expanded;
         scope->stage = L"DesktopBitmap";
-        if (!domain.installed && !g_meshDesktopCropOnly && scope->graphContext == scope->context &&
+        // A transient system brush can have no live bitmap during a snap.
+        // Permit one independent capture for this verified draw only.
+        const bool freshTransient = domain.installed && transient && attempted &&
+            scope->attempts == 1 && scope->validatedTree && scope->revision &&
+            !scope->backdropSourcePixels && !scope->backdropPasses;
+        if ((!domain.installed || freshTransient) && !g_meshDesktopCropOnly && scope->graphContext == scope->context &&
             scope->frame && scope->backdropPasses < 8 &&
             g_mesh25BackdropRenderReady.load(std::memory_order_acquire) &&
             PlanMesh25BackdropCapture(*scope, image, source, nullptr, coverage) &&
             PrepareMesh25ExpandedBackdrop(*scope, source, coverage, expanded) &&
             TryRenderMesh25Backdrop(*scope, image, expanded.image, expanded.input, output, &coverage))
         {
-            scope->backdropCaptureStage = L"FreshDesktop";
-            if (trace) ++trace->screen;
+            scope->backdropCaptureStage = freshTransient ? L"FreshTransient" : L"FreshDesktop";
+            if (trace) { ++trace->screen; trace->recovered += freshTransient; }
         }
         else if (trace) trace->fallback = scope->stage;
         return result;
@@ -8951,12 +8980,18 @@ static void* __cdecl Mesh25EffectInputHook(void* image, void* output)
         }
         const bool prepared = (recovered || (planned && !coverage.covered)) &&
             PrepareMesh25ExpandedBackdrop(*scope, source, coverage, expanded);
-        scope->backdropCaptureStage = prepared ? (recovered ? L"Replanned" : L"Ready") :
+        scope->backdropCaptureStage = prepared ? (recovered ? L"Replanned" : (coverage.stale ? L"RestoredSize" : L"Ready")) :
             (planned && coverage.covered ? L"NativeCoverage" : scope->stage);
         if (prepared &&
             TryRenderMesh25Backdrop(*scope, image, expanded.image, expanded.input, output, &coverage))
         {
-            if (trace) { ++trace->screen; trace->recovered += recovered; }
+            if (trace) { ++trace->screen; trace->recovered += recovered || coverage.stale; }
+            return result;
+        }
+        if (planned && coverage.stale)
+        {
+            // Preserve the caller's original input if refreshing the old crop failed.
+            if (trace) trace->fallback = L"StaleDesktop";
             return result;
         }
         // Reuse a sufficient live crop, or keep it as the expansion fallback.
