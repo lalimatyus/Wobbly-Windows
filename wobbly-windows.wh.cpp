@@ -2,7 +2,7 @@
 // @id              wobbly-windows
 // @name            Wobbly Windows
 // @description     The classic Compiz/KDE Plasma style Wobbly Windows effect for Windows 11!
-// @version         0.407
+// @version         0.408
 // @author          lalimatyus
 // @github          https://github.com/lalimatyus
 // @include         dwm.exe
@@ -6727,6 +6727,7 @@ struct Mesh25MaterialScope
     CoreMaterialSizeF backdropCaptureSize = {}, backdropRenderSize = {};
     const wchar_t* backdropCaptureStage = L"Inactive";
     unsigned backdropInterpolation = 0;
+    CoreBackdropSizeU filteredSize = {};
     long backdropResult = E_PENDING;
     const wchar_t* screenStage = L"Inactive";
     bool bound = false;
@@ -6763,7 +6764,7 @@ static void LogMesh25Material(const Mesh25MaterialScope& scope)
         CurrentMeshMaterial().materialLoggedEpoch.store(scope.epoch, std::memory_order_relaxed);
         CurrentMeshMaterial().materialLogAt.store(now, std::memory_order_relaxed);
         Wh_Log(L"MESH 25H2 ACRYLIC: HWND=%p bound=%d stage=%s attempts=%u validations=%u "
-               L"screenStage=%s frame=%d direct=%d graph=%.1fx%.1f passes=%u pixels=%llu interpolation=%u screenResult=0x%08X capture=%.0fx%.0f captureStage=%s sourcePixels=%llu output=%.0fx%.0f tiles=%u dragging=%d originValid=%d originDelta=(%.1f,%.1f) desktopResult=0x%08X bitmap=%d",
+               L"screenStage=%s frame=%d direct=%d graph=%.1fx%.1f passes=%u pixels=%llu interpolation=%u screenResult=0x%08X capture=%.0fx%.0f captureStage=%s sourcePixels=%llu output=%.0fx%.0f tiles=%u dragging=%d originValid=%d originDelta=(%.1f,%.1f) desktopResult=0x%08X bitmap=%d prefilter=%ux%u",
                CurrentMeshMaterial().targetHwnd.load(std::memory_order_acquire),
                scope.bound, scope.stage, scope.attempts, scope.validations, scope.screenStage,
                scope.geometryReady, scope.sawDirect, scope.backdropGraphSize.width, scope.backdropGraphSize.height, scope.backdropPasses,
@@ -6772,7 +6773,8 @@ static void LogMesh25Material(const Mesh25MaterialScope& scope)
                scope.backdropCaptureStage, static_cast<unsigned long long>(scope.backdropSourcePixels),
                scope.backdropRenderSize.width, scope.backdropRenderSize.height, scope.backdropTiles,
                scope.dragging, scope.originValid, scope.deltaX, scope.deltaY,
-               static_cast<unsigned>(scope.desktopResult), scope.desktopBitmap);
+               static_cast<unsigned>(scope.desktopResult), scope.desktopBitmap,
+               scope.filteredSize.width, scope.filteredSize.height);
     }
 }
 
@@ -8156,7 +8158,7 @@ struct Mesh25FilterPlan
 };
 
 static bool PlanMesh25BackdropFilter(CoreBackdropSizeU source, CoreMaterialSizeF target,
-                                     size_t available, Mesh25FilterPlan& plan)
+                                     size_t available, Mesh25FilterPlan& plan, bool smoothCrop = false)
 {
     if (!source.width || !source.height || source.width > 8192 || source.height > 8192 ||
         !std::isfinite(target.width) || !std::isfinite(target.height) ||
@@ -8180,6 +8182,22 @@ static bool PlanMesh25BackdropFilter(CoreBackdropSizeU source, CoreMaterialSizeF
         }
         if (!needsFilter(size) && candidate.pixels <= available)
         {
+            // A moving crop can still be twice the output size. Average the
+            // last pair before warping so a stretched patch cannot skip it.
+            if (smoothCrop && first == 2 && candidate.count < kCoreBackdropFilterLevels)
+            {
+                auto next = size;
+                if (size.width > 1.5f * target.width) next.width = (size.width + 1) / 2;
+                if (size.height > 1.5f * target.height) next.height = (size.height + 1) / 2;
+                const size_t extra = size_t{next.width} * next.height;
+                // Keep room for the padded image. Never increase the first stride for this pass.
+                if ((next.width != size.width || next.height != size.height) &&
+                    extra <= (available - candidate.pixels) / 2)
+                {
+                    candidate.levels[candidate.count++] = next;
+                    candidate.pixels += extra;
+                }
+            }
             plan = candidate;
             return true;
         }
@@ -8542,7 +8560,7 @@ struct Mesh25EdgePlan
 
 static bool PlanMesh25Edges(Mesh25BackdropWarp& warp, const CoreMaterialInputMetadata& metadata,
                             unsigned factorX, unsigned factorY, bool filtered, size_t budget,
-                            Mesh25EdgePlan& plan)
+                            Mesh25EdgePlan& plan, bool smoothCrop = false)
 {
     if (!warp.ready || !warp.count || !factorX || !factorY || !(warp.scaleX > 0 && warp.scaleY > 0))
         return false;
@@ -8582,10 +8600,12 @@ static bool PlanMesh25Edges(Mesh25BackdropWarp& warp, const CoreMaterialInputMet
     // Preserve 1:1 sampling in the interior. Stretch the outermost texels
     // into the overscan without reflecting a second image of the desktop.
     struct Axis { float cuts[6], scale[5], origin[5]; };
-    const auto axis = [](double start, double end, double offset, double length)
+    const auto axis = [smoothCrop](double start, double end, double offset, double length, unsigned factor)
     {
         Axis a{};
-        const double band = std::clamp(std::floor((end - start) / 3), 1.0, 8.0);
+        // Keep the edge blend within the same 32 physical pixels at 8:1.
+        const double limit = smoothCrop ? std::clamp(32.0 / factor, 1.0, 8.0) : 8.0;
+        const double band = std::clamp(std::floor((end - start) / 3), 1.0, limit);
         const double lo = start - offset, hi = end - offset;
         const double before = lo > 0 ? std::clamp(lo, 1.0, band) : 0;
         const double after = hi < length ? std::clamp(length - hi, 1.0, band) : 0;
@@ -8605,7 +8625,8 @@ static bool PlanMesh25Edges(Mesh25BackdropWarp& warp, const CoreMaterialInputMet
         }
         return a;
     };
-    const auto x = axis(x0, xEnd, left, width), y = axis(y0, yEnd, top, height);
+    const auto x = axis(x0, xEnd, left, width, factorX);
+    const auto y = axis(y0, yEnd, top, height, factorY);
     plan = {};
     plan.size = {float(width), float(height)};
     plan.dx = float(-left);
@@ -8628,6 +8649,7 @@ static bool TryRenderMesh25Backdrop(Mesh25MaterialScope& scope, void* captured, 
         scope.graphSize.width < 1 || scope.graphSize.height < 1 ||
         scope.graphSize.width > 32768 || scope.graphSize.height > 32768) return false;
     ++scope.backdropPasses;
+    scope.filteredSize = {};
     scope.stage = L"ScreenSpaceSource";
     if (!IsReadableMemory(source, 0x70) || !IsReadableMemory(output, 0x70) ||
         std::memcmp(static_cast<const BYTE*>(source) + 0x68, static_cast<const BYTE*>(output) + 0x68, 3)) return false;
@@ -8661,8 +8683,9 @@ static bool TryRenderMesh25Backdrop(Mesh25MaterialScope& scope, void* captured, 
     scope.stage = L"ScreenSpaceFilterBudget";
     constexpr size_t frameLimit = 2 * kCoreBackdropFilterPixels;
     Mesh25FilterPlan plan;
+    const bool smoothCrop = g_meshDesktopCropOnly && !scope.directInput;
     if (scope.filterWork >= frameLimit || !PlanMesh25BackdropFilter(logical, size,
-        std::min(kCoreBackdropFilterPixels, frameLimit - scope.filterWork), plan)) return false;
+        std::min(kCoreBackdropFilterPixels, frameLimit - scope.filterWork), plan, smoothCrop)) return false;
     const CoreBackdropRenderOptions options{2, 1, {}};
     const long pushed = g_mesh25OptionsPush(scope.graphContext, nullptr, &options, true);
     if (pushed < 0) return false;
@@ -8698,6 +8721,7 @@ static bool TryRenderMesh25Backdrop(Mesh25MaterialScope& scope, void* captured, 
             current = next;
             input = filtered[level].input;
         }
+        scope.filteredSize = valid ? current : CoreBackdropSizeU{};
         Mesh25BackdropWarp warp;
         if (valid) scope.stage = L"ScreenSpaceMapping";
         if (valid && PlanMesh25BackdropWarp(scope, captured, desktop, metadata, allocation, size, factorX, factorY, plan.count != 0, warp, coverage))
@@ -8708,7 +8732,7 @@ static bool TryRenderMesh25Backdrop(Mesh25MaterialScope& scope, void* captured, 
             const size_t remaining = limited ? std::min(kCoreBackdropFilterPixels - chainPixels,
                                                        frameLimit - scope.filterWork) : 0;
             if ((scope.dragging || limited) && PlanMesh25Edges(warp, metadata, factorX, factorY,
-                                                            plan.count != 0, remaining, edge))
+                                                            plan.count != 0, remaining, edge, smoothCrop))
             {
                 scope.stage = L"ScreenSpaceEdges";
                 const size_t pixels = size_t(edge.size.width) * size_t(edge.size.height);
@@ -8918,8 +8942,9 @@ static void* __cdecl Mesh25EffectInputHook(void* image, void* output)
         scope->stage = L"DesktopBitmap";
         // A transient system brush can have no live bitmap during a snap.
         // Permit one independent capture for this verified draw only.
+        // Skip the redundant second capture when the desktop draw was aborted.
         const bool freshTransient = domain.installed && transient && attempted &&
-            scope->attempts == 1 && scope->validatedTree && scope->revision &&
+            scope->desktopResult != E_ABORT && scope->attempts == 1 && scope->validatedTree && scope->revision &&
             !scope->backdropSourcePixels && !scope->backdropPasses;
         if ((!domain.installed || freshTransient) && !g_meshDesktopCropOnly && scope->graphContext == scope->context &&
             scope->frame && scope->backdropPasses < 8 &&
