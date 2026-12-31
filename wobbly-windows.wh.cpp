@@ -2,7 +2,7 @@
 // @id              wobbly-windows
 // @name            Wobbly Windows
 // @description     The classic Compiz/KDE Plasma style Wobbly Windows effect for Windows 11!
-// @version         0.408
+// @version         0.409
 // @author          lalimatyus
 // @github          https://github.com/lalimatyus
 // @include         dwm.exe
@@ -907,6 +907,7 @@ struct WindowAnimationSlot
     bool windowStateThrob;
     bool meshWindowState;
     bool meshPointerSnapPending;
+    bool explorerBlur;
     ULONGLONG meshPrepareUntil;
     RECT meshWindowRect;
     unsigned int hookUsers;
@@ -4290,6 +4291,7 @@ struct MeshMaterialState
     IUnknown* serverGeometry = nullptr;
     std::atomic_bool backdropSeen = false;
     std::atomic<std::uint64_t> transientKey = 0;
+    std::atomic<std::uint64_t> blurDragKey = 0;
     std::atomic<ULONGLONG> materialLoggedEpoch = 0;
     std::atomic<ULONGLONG> materialLogAt = 0;
 };
@@ -4386,6 +4388,7 @@ static void ClearCoreMaterialTarget()
     materialState.sourceObservation = {};
     materialState.backdropSeen.store(false, std::memory_order_relaxed);
     materialState.transientKey.store(0, std::memory_order_relaxed);
+    materialState.blurDragKey.store(0, std::memory_order_relaxed);
     IUnknown* retiredGeometry = std::exchange(materialState.serverGeometry, nullptr);
     materialState.clientReady.store(false, std::memory_order_release);
     materialState.clientChannelId.store(0, std::memory_order_relaxed);
@@ -5065,12 +5068,23 @@ CoreMeshDraw_t g_coreMeshDrawFunction = nullptr, g_coreMeshDrawOriginal = nullpt
 CoreMeshData_t g_coreMeshDataFunction = nullptr;
 void* g_coreMeshGroupVtable = nullptr;
 std::atomic_bool g_coreMeshFrameReady = false;
+struct CoreBlurOrigin
+{
+    float x = 0, y = 0;
+    bool valid = false;
+    bool operator==(const CoreBlurOrigin&) const = default;
+};
+static CoreBlurOrigin ReadCoreBlurOrigin(const void* context);
+
 struct CoreMeshFrame
 {
     void* image = nullptr;
     ULONGLONG epoch = 0;
     bool ready = false, refreshed = false;
     unsigned backdropPasses = 0;
+    CoreBlurOrigin blurOrigin;
+    bool blurDrag = false, blurSync = false;
+    double blurDeltaX = 0, blurDeltaY = 0;
     const wchar_t* stage = L"Unavailable";
     CoreMeshVertex vertices[kCoreMeshVertices] = {};
     float columns[kCoreMeshSide] = {}, rows[kCoreMeshSide] = {};
@@ -5094,6 +5108,7 @@ static void RefreshMeshMaterialFrame(MeshMarkDirty_t mark, CoreMeshFrame& frame,
         SRWLOCK lock = SRWLOCK_INIT;
         ULONGLONG epoch = 0;
         DWORD thread = 0;
+        CoreBlurOrigin origin;
         CoreMeshVertex vertices[kCoreMeshVertices]{};
     };
     static RefreshCache caches[MAX_ANIMATION_SLOTS];
@@ -5101,11 +5116,13 @@ static void RefreshMeshMaterialFrame(MeshMarkDirty_t mark, CoreMeshFrame& frame,
     const DWORD thread = GetCurrentThreadId();
     AcquireSRWLockExclusive(&cache.lock);
     const bool repeat = cache.thread == thread && cache.epoch == epoch &&
+        cache.origin == frame.blurOrigin &&
         !std::memcmp(cache.vertices, frame.vertices, sizeof(cache.vertices));
     if (!repeat)
     {
         cache.thread = thread;
         cache.epoch = epoch;
+        cache.origin = frame.blurOrigin;
         std::memcpy(cache.vertices, frame.vertices, sizeof(cache.vertices));
     }
     ReleaseSRWLockExclusive(&cache.lock);
@@ -5185,7 +5202,13 @@ static long __cdecl CoreMeshDrawHook(void* context, void* geometry, void* image)
         {
             frame.stage = L"Ready";
             if (!g_coreMaterialRealizeDepth)
+            {
+                const auto& material = CurrentMeshMaterial();
+                const auto key = material.blurDragKey.load(std::memory_order_acquire);
+                frame.blurDrag = !restore.previous && key && key == material.targetKey.load(std::memory_order_acquire);
+                if (frame.blurDrag) frame.blurOrigin = ReadCoreBlurOrigin(context);
                 RefreshMeshMaterialFrame(g_coreMarkDirty, frame, image, epoch);
+            }
         }
     }
     return g_coreMeshDrawOriginal(context, geometry, image);
@@ -5540,6 +5563,19 @@ static bool ReadCoreBackdropDrawTransform(const void* context, float (&output)[1
     return true;
 }
 
+// On the verified 23H2 path DrawMesh2D receives the drawing interface.
+// Save the outer translation before the image switches to its local DPI transform.
+static CoreBlurOrigin ReadCoreBlurOrigin(const void* context)
+{
+    const auto address = reinterpret_cast<uintptr_t>(context);
+    float m[16]{};
+    if (address < 0x10 || !ReadCoreBackdropDrawTransform(reinterpret_cast<const void*>(address - 0x10), m) ||
+        m[0] != 1 || m[5] != 1 || m[10] != 1 || m[15] != 1 ||
+        m[1] || m[2] || m[3] || m[4] || m[6] || m[7] || m[8] || m[9] || m[11] || m[14] ||
+        std::abs(m[12]) > 1048576 || std::abs(m[13]) > 1048576) return {};
+    return {m[12], m[13], true};
+}
+
 // Bounded first-pass compensation: 4x4 affine patches in the existing 64x64
 // input. Foreground geometry is unchanged. This is not full-resolution blur.
 constexpr unsigned kCoreBackdropWarpSide = 4, kCoreBackdropWarpTiles = 16;
@@ -5674,7 +5710,7 @@ static bool ExpandCoreBackdropCapture(const CoreMaterialObservation& observation
     auto& region = *g_coreBackdropCaptureRegion;
     region.planned = region.applied = false;
     const auto& request = *g_coreBackdropRequest;
-    const auto& frame = *g_coreMeshFrame;
+    auto& frame = *g_coreMeshFrame;
     CoreBackdropCoordinates captured;
     float draw[16]{};
     region.stage = L"CaptureCoordinates";
@@ -5715,8 +5751,23 @@ static bool ExpandCoreBackdropCapture(const CoreMaterialObservation& observation
         region.stage = matchingScales ? L"DesktopOverlap" : L"DesktopScale";
         return false;
     }
-    const double offsetX = nativeTranslation ? nativeOffsetX : bounds[0] - captured.bounds.left;
-    const double offsetY = nativeTranslation ? nativeOffsetY : bounds[1] - captured.bounds.top;
+    double offsetX = nativeTranslation ? nativeOffsetX : bounds[0] - captured.bounds.left;
+    double offsetY = nativeTranslation ? nativeOffsetY : bounds[1] - captured.bounds.top;
+    // Keep the sampled crop and the mesh in the same draw. Reject unrelated
+    // target coordinates, including monitor-local origins on a different display.
+    frame.blurSync = false;
+    if (frame.blurOrigin.valid)
+    {
+        frame.blurDeltaX = frame.blurOrigin.x - offsetX;
+        frame.blurDeltaY = frame.blurOrigin.y - offsetY;
+        if (std::abs(frame.blurDeltaX) <= std::min(512.0, drawWidth * 0.5) &&
+            std::abs(frame.blurDeltaY) <= std::min(512.0, drawHeight * 0.5))
+        {
+            offsetX = frame.blurOrigin.x;
+            offsetY = frame.blurOrigin.y;
+            frame.blurSync = true;
+        }
+    }
     const double drawOriginX = draw[12] - frame.columns[1] + offsetX;
     const double drawOriginY = draw[13] - frame.rows[1] + offsetY;
     region.stage = L"MeshCoverage";
@@ -6124,14 +6175,18 @@ static bool RenderSampledCoreBackdrop(CoreMaterialObservation& observation,
         g_coreBackdropRenderReady.store(false, std::memory_order_release);
     const auto now = GetTickCount64();
     auto last = g_coreBackdropCoordinatesLogAt.load(std::memory_order_relaxed);
-    if ((!last || now - last >= 1000) &&
+    if (g_coreMeshFrame && (!last || now - last >= 1000) &&
         g_coreBackdropCoordinatesLogAt.compare_exchange_strong(last, now, std::memory_order_relaxed))
         Wh_Log(L"MESH BACKDROP RENDER: bound=%d linear=%d filtered=%d levels=%u tiles=%u "
                L"storage=%ux%u filterStorage=%ux%u pixels=%llu restored=%d persistent=1 "
-               L"sourceStorage=%ux%u sourceUseful=%.1fx%.1f expanded=%d outside=%u warpStage=%s",
+               L"sourceStorage=%ux%u sourceUseful=%.1fx%.1f expanded=%d outside=%u warpStage=%s "
+               L"blurDrag=%d originValid=%d blurSync=%d blurDelta=(%.1f,%.1f)",
                bound, linear, filtered.ready, filtered.levels, submitted, allocated.width, allocated.height,
                filtered.size.width, filtered.size.height, static_cast<unsigned long long>(filtered.pixels), restored,
-               live.size.width, live.size.height, live.useful.width, live.useful.height, live.expanded, warp.outsideSamples, warp.stage);
+               live.size.width, live.size.height, live.useful.width, live.useful.height, live.expanded, warp.outsideSamples, warp.stage,
+               g_coreMeshFrame->blurDrag, g_coreMeshFrame->blurOrigin.valid,
+               live.expanded && g_coreMeshFrame->blurSync && bound && warp.ready,
+               g_coreMeshFrame->blurDeltaX, g_coreMeshFrame->blurDeltaY);
     return bound && IsCurrentCoreBackdropRequest(request, observation);
 }
 
@@ -10142,6 +10197,7 @@ static void UpdateNativeVertexMesh(NativeMeshState& state, const RECT* sourceBou
     WobbleMesh physics = {};
     RECT physicsRect = {};
     bool geometrySprings = false;
+    bool explorerBlur = false;
     ULONGLONG generation = 0;
     ULONGLONG revision = 0;
     bool found = false;
@@ -10152,6 +10208,7 @@ static void UpdateNativeVertexMesh(NativeMeshState& state, const RECT* sourceBou
         physics = slot.mesh;
         physicsRect = slot.meshWindowRect;
         geometrySprings = slot.mesh.geometrySprings;
+        explorerBlur = slot.explorerBlur;
         generation = slot.generation;
         revision = slot.meshRevision;
         found = true;
@@ -10171,6 +10228,10 @@ static void UpdateNativeVertexMesh(NativeMeshState& state, const RECT* sourceBou
         DetachNativeMesh(L"mesh-generation-changed");
         return;
     }
+    const bool moving = physics.dragging && !physics.resizing && !geometrySprings;
+    if (!state.uses25H2Capture)
+        CurrentMeshMaterial().blurDragKey.store(explorerBlur && moving ? state.materialKey : 0,
+                                                std::memory_order_release);
     if (state.meshGeneration == generation && state.submittedMeshRevision == revision &&
         state.geometrySubmitted)
         return;
@@ -10205,7 +10266,7 @@ static void UpdateNativeVertexMesh(NativeMeshState& state, const RECT* sourceBou
     }
     const long result = UploadNativeMeshVertices(state.mesh, state.uses25H2Capture,
         control, state.width, state.height, state.sourcePadding, state.uses25H2Capture ? state.materialKey : 0,
-        physics.dragging && !physics.resizing && !geometrySprings ? visualOffset : nullptr);
+        moving ? visualOffset : nullptr);
     if (result < 0)
     {
         Wh_Log(L"NATIVE VERTEX MESH UPDATE FAILED: HWND=%p result=0x%08X",
@@ -13441,7 +13502,7 @@ static bool StartMeshWindowStateTransition(HWND hwnd, const RECT& current, const
 
 
 // Called only on interactive start, outside scene/render callbacks and locks.
-static void LogMeshWindowMaterial(HWND hwnd)
+static bool InspectMeshWindowMaterial(HWND hwnd)
 {
     struct AccentPolicy { int state, flags; DWORD color; int animation; } accent{};
     struct AttributeData { int attribute; void* data; size_t size; } data{19, &accent, sizeof(accent)};
@@ -13455,11 +13516,19 @@ static void LogMeshWindowMaterial(HWND hwnd)
         ? g_dwmGetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &backdrop, sizeof(backdrop)) : E_NOTIMPL;
     const long hostResult = g_dwmGetWindowAttribute
         ? g_dwmGetWindowAttribute(hwnd, DWMWA_USE_HOSTBACKDROPBRUSH, &host, sizeof(host)) : E_NOTIMPL;
+    // The accent query can be unavailable across processes. Explorer with
+    // the automatic system backdrop still has to supply a live blur graph.
+    wchar_t className[64]{};
+    const bool explorerBlur = !g_meshNativeProfile && backdropResult >= 0 &&
+        (backdrop == DWMSBT_AUTO || backdrop == DWMSBT_NONE) &&
+        (!accentRead || accent.state == 3) && GetClassNameW(hwnd, className, ARRAYSIZE(className)) &&
+        (!lstrcmpiW(className, L"CabinetWClass") || !lstrcmpiW(className, L"ExploreWClass"));
     Wh_Log(L"MESH WINDOW MATERIAL: HWND=%p accentRead=%d accent=%d accentFlags=0x%X "
-           L"systemBackdrop=%d backdropResult=0x%08X hostBackdrop=%d hostResult=0x%08X readOnly=1",
+           L"systemBackdrop=%d backdropResult=0x%08X hostBackdrop=%d hostResult=0x%08X readOnly=1 explorerBlur=%d",
            hwnd, accentRead, accentRead ? accent.state : -1, accentRead ? accent.flags : 0,
            backdropResult >= 0 ? backdrop : -1, static_cast<unsigned>(backdropResult),
-           hostResult >= 0 ? static_cast<int>(host) : -1, static_cast<unsigned>(hostResult));
+           hostResult >= 0 ? static_cast<int>(host) : -1, static_cast<unsigned>(hostResult), explorerBlur);
+    return explorerBlur;
 }
 
 static void HandleMoveSizeStart(HWND hwnd)
@@ -13511,7 +13580,7 @@ static void HandleMoveSizeStart(HWND hwnd)
         localMousePosition.x *= g_resizeCoordinateScale;
         localMousePosition.y *= g_resizeCoordinateScale;
     }
-    if (physicalCoordinates) LogMeshWindowMaterial(hwnd);
+    const bool explorerBlur = physicalCoordinates && InspectMeshWindowMaterial(hwnd);
     double meshWidth = static_cast<double>(width) * g_resizeCoordinateScale;
     double meshHeight = static_cast<double>(height) * g_resizeCoordinateScale;
     int slotIndex = AcquireAnimationSlot(hwnd, activeSettings, meshWidth, meshHeight,
@@ -13525,6 +13594,7 @@ static void HandleMoveSizeStart(HWND hwnd)
     if (dragSlot.active && dragSlot.hwnd == hwnd)
     {
         dragSlot.meshWindowRect = rect;
+        dragSlot.explorerBlur = explorerBlur;
         dragSlot.meshPrepareUntil = 0;
         dragSlot.meshPointerSnapPending = false;
         SetMeshResizeMode(dragSlot.mesh, operationTypeKnown && operationResizing);
