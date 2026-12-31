@@ -2,7 +2,7 @@
 // @id              wobbly-windows
 // @name            Wobbly Windows
 // @description     The classic Compiz/KDE Plasma style Wobbly Windows effect for Windows 11!
-// @version         0.410
+// @version         0.411
 // @author          lalimatyus
 // @github          https://github.com/lalimatyus
 // @include         dwm.exe
@@ -4101,6 +4101,8 @@ struct AcrylicRequests
         unsigned width = 0, height = 0, requests = 0, ready = 0, aborted = 0, rendered = 0;
     } sizes[3]{};
     unsigned samples = 0, paints = 0, noRequest = 0, bypass = 0, invalid = 0, overflow = 0;
+    unsigned cached = 0, cachedReady = 0, cachedOnly = 0, mixed = 0, corrected = 0;
+    const wchar_t* lastStage = L"None";
 
     Size* Find(unsigned w, unsigned h)
     {
@@ -4132,7 +4134,13 @@ struct AcrylicRequests
         if (!frame.samples) return;
         ++samples;
         paints += painted;
-        noRequest += painted && !frame.sizes[0].requests && !frame.invalid && !frame.bypass;
+        noRequest += painted && !frame.cached && !frame.sizes[0].requests && !frame.invalid && !frame.bypass;
+        cached += frame.cached;
+        cachedReady += frame.cachedReady;
+        corrected += frame.corrected;
+        cachedOnly += frame.cached && !frame.sizes[0].requests;
+        mixed += frame.cached && frame.sizes[0].requests;
+        if (frame.cached) lastStage = frame.lastStage;
         bypass += frame.bypass;
         invalid += frame.invalid;
         overflow += frame.overflow;
@@ -4152,6 +4160,8 @@ struct AcrylicRequests
         if (!samples) return;
         Wh_Log(L"MESH STYLER ACRYLIC: HWND=%p samples=%u paints=%u noRequest=%u bypass=%u invalid=%u overflow=%u",
                hwnd, samples, paints, noRequest, bypass, invalid, overflow);
+        Wh_Log(L"MESH ACRYLIC CACHE: HWND=%p requests=%u ready=%u cacheOnly=%u mixed=%u corrected=%u stage=%s",
+               hwnd, cached, cachedReady, cachedOnly, mixed, corrected, lastStage);
         for (const auto& s : sizes)
             if (s.requests)
                 Wh_Log(L"MESH ACRYLIC SIZE: HWND=%p size=%ux%u requests=%u ready=%u aborted=%u rendered=%u",
@@ -4361,6 +4371,7 @@ struct MeshMaterialState
     IUnknown* serverGeometry = nullptr;
     std::atomic_bool backdropSeen = false;
     std::atomic<std::uint64_t> transientKey = 0;
+    std::atomic<std::uint64_t> explorerTreatmentKey = 0;
     std::atomic<std::uint64_t> blurDragKey = 0, blurFilterKey = 0;
     std::atomic<ULONGLONG> materialLoggedEpoch = 0;
     std::atomic<ULONGLONG> materialLogAt = 0;
@@ -4458,6 +4469,7 @@ static void ClearCoreMaterialTarget()
     materialState.sourceObservation = {};
     materialState.backdropSeen.store(false, std::memory_order_relaxed);
     materialState.transientKey.store(0, std::memory_order_relaxed);
+    materialState.explorerTreatmentKey.store(0, std::memory_order_relaxed);
     materialState.blurDragKey.store(0, std::memory_order_relaxed);
     materialState.blurFilterKey.store(0, std::memory_order_relaxed);
     IUnknown* retiredGeometry = std::exchange(materialState.serverGeometry, nullptr);
@@ -4483,7 +4495,8 @@ static void ClearCoreMaterialTarget()
 }
 
 static void SetCoreMaterialTarget(void* image, void* sourceProxy, HWND hwnd, bool observeOnly = false,
-                                  bool cachedTreatment = false, bool refreshOnDraw = false)
+                                  bool cachedTreatment = false, bool refreshOnDraw = false,
+                                  bool explorerTreatment = false)
 {
     ClearCoreMaterialTarget();
     if (!g_coreMaterialBridgeReady.load(std::memory_order_acquire) && !observeOnly) return;
@@ -4498,6 +4511,7 @@ static void SetCoreMaterialTarget(void* image, void* sourceProxy, HWND hwnd, boo
     }
     CurrentMeshMaterial().targetHwnd.store(hwnd, std::memory_order_relaxed);
     CurrentMeshMaterial().transientKey.store(cachedTreatment ? key : 0, std::memory_order_relaxed);
+    CurrentMeshMaterial().explorerTreatmentKey.store(explorerTreatment ? key : 0, std::memory_order_relaxed);
     CurrentMeshMaterial().backdropSeen.store(refreshOnDraw, std::memory_order_relaxed);
     CurrentMeshMaterial().targetKey.store(key, std::memory_order_release);
     g_meshMaterialMask.fetch_or(1u << g_meshLaneIndex, std::memory_order_release);
@@ -5152,7 +5166,7 @@ struct CoreMeshFrame
     void* image = nullptr;
     ULONGLONG epoch = 0;
     bool ready = false, refreshed = false;
-    unsigned backdropPasses = 0;
+    unsigned backdropPasses = 0, treatmentPasses = 0;
     CoreBlurOrigin blurOrigin;
     bool blurFilter = false, blurDrag = false, blurSync = false;
     unsigned blurGrid = 0;
@@ -5683,6 +5697,45 @@ static bool ReadCoreBackdropMeshMapping(const CoreBackdropRequest& request, cons
            right <= frame.columns[kCoreMeshSide - 1] && bottom <= frame.rows[kCoreMeshSide - 1];
 }
 
+static void MapCoreBackdropPatches(CoreBackdropWarp& warp, const CoreBackdropRequest& request,
+                                   const CoreMeshFrame* frame, const float (&draw)[16],
+                                   CoreMaterialSizeF target, CoreMaterialSizeF pixels,
+                                   double scaleX, double scaleY, double sourceOffsetX, double sourceOffsetY)
+{
+    const double stepU = request.size.width * draw[0] / target.width;
+    const double stepV = request.size.height * draw[5] / target.height;
+    warp.stage = L"TriangleMapping";
+    for (unsigned row = 0; row < kCoreBackdropWarpSide; ++row)
+        for (unsigned column = 0; column < kCoreBackdropWarpSide; ++column)
+        {
+            const unsigned index = row * kCoreBackdropWarpSide + column;
+            auto& rect = warp.rectangles[index];
+            rect = {target.width * column / kCoreBackdropWarpSide, target.height * row / kCoreBackdropWarpSide,
+                    target.width * (column + 1) / kCoreBackdropWarpSide, target.height * (row + 1) / kCoreBackdropWarpSide};
+            const double cx = (rect.left + rect.right) * 0.5, cy = (rect.top + rect.bottom) * 0.5;
+            double x = 0, y = 0, j[4] = {};
+            if (!EvaluateCoreMeshFrame(*frame, cx * stepU + draw[12], cy * stepV + draw[13], x, y, j)) return;
+            const double px = (x + sourceOffsetX) * scaleX;
+            const double py = (y + sourceOffsetY) * scaleY;
+            const double a = j[0] * stepU * scaleX, b = j[2] * stepU * scaleY;
+            const double c = j[1] * stepV * scaleX, d = j[3] * stepV * scaleY;
+            const double values[] = {a, b, c, d, px - cx * a - cy * c, py - cx * b - cy * d};
+            for (double value : values) if (!std::isfinite(value) || std::abs(value) > 1.0e9) return;
+            if (std::abs(a * d - b * c) < 1.0e-12) return;
+            warp.sampling[index] = {static_cast<float>(a), static_cast<float>(b), static_cast<float>(c),
+                                    static_cast<float>(d), static_cast<float>(values[4]), static_cast<float>(values[5])};
+            warp.outsideSamples += px < 0 || py < 0 || px > pixels.width || py > pixels.height;
+        }
+    double centerX = 0, centerY = 0, j[4] = {};
+    const double u = request.size.width * draw[0] * 0.5 + draw[12];
+    const double v = request.size.height * draw[5] * 0.5 + draw[13];
+    if (!EvaluateCoreMeshFrame(*frame, u, v, centerX, centerY, j)) return;
+    warp.centerDx = centerX - (u - frame->columns[1]);
+    warp.centerDy = centerY - (v - frame->rows[1]);
+    warp.ready = true;
+    warp.stage = L"Ready";
+}
+
 static void BuildCoreBackdropWarp(CoreBackdropWarp& warp, const CoreBackdropRequest& request,
                                   void* image, const CoreBackdropLiveSource& source, CoreMaterialSizeF target, const CoreMaterialSizeF* sampledExtent = nullptr)
 {
@@ -5718,38 +5771,7 @@ static void BuildCoreBackdropWarp(CoreBackdropWarp& warp, const CoreBackdropRequ
     const CoreMaterialSizeF pixels = sampledExtent ? *sampledExtent : source.useful;
     if (!pixels.width || !pixels.height) return;
     const double scaleX = pixels.width / width, scaleY = pixels.height / height;
-    const double stepU = request.size.width * draw[0] / target.width;
-    const double stepV = request.size.height * draw[5] / target.height;
-    warp.stage = L"TriangleMapping";
-    for (unsigned row = 0; row < kCoreBackdropWarpSide; ++row)
-        for (unsigned column = 0; column < kCoreBackdropWarpSide; ++column)
-        {
-            const unsigned index = row * kCoreBackdropWarpSide + column;
-            auto& rect = warp.rectangles[index];
-            rect = {target.width * column / kCoreBackdropWarpSide, target.height * row / kCoreBackdropWarpSide,
-                    target.width * (column + 1) / kCoreBackdropWarpSide, target.height * (row + 1) / kCoreBackdropWarpSide};
-            const double cx = (rect.left + rect.right) * 0.5, cy = (rect.top + rect.bottom) * 0.5;
-            double x = 0, y = 0, j[4] = {};
-            if (!EvaluateCoreMeshFrame(*frame, cx * stepU + draw[12], cy * stepV + draw[13], x, y, j)) return;
-            const double px = (x + sourceOffsetX) * scaleX;
-            const double py = (y + sourceOffsetY) * scaleY;
-            const double a = j[0] * stepU * scaleX, b = j[2] * stepU * scaleY;
-            const double c = j[1] * stepV * scaleX, d = j[3] * stepV * scaleY;
-            const double values[] = {a, b, c, d, px - cx * a - cy * c, py - cx * b - cy * d};
-            for (double value : values) if (!std::isfinite(value) || std::abs(value) > 1.0e9) return;
-            if (std::abs(a * d - b * c) < 1.0e-12) return;
-            warp.sampling[index] = {static_cast<float>(a), static_cast<float>(b), static_cast<float>(c),
-                                    static_cast<float>(d), static_cast<float>(values[4]), static_cast<float>(values[5])};
-            warp.outsideSamples += px < 0 || py < 0 || px > pixels.width || py > pixels.height;
-        }
-    double centerX = 0, centerY = 0, j[4] = {};
-    const double u = request.size.width * draw[0] * 0.5 + draw[12];
-    const double v = request.size.height * draw[5] * 0.5 + draw[13];
-    if (!EvaluateCoreMeshFrame(*frame, u, v, centerX, centerY, j)) return;
-    warp.centerDx = centerX - (u - frame->columns[1]);
-    warp.centerDy = centerY - (v - frame->rows[1]);
-    warp.ready = true;
-    warp.stage = L"Ready";
+    MapCoreBackdropPatches(warp, request, frame, draw, target, pixels, scaleX, scaleY, sourceOffsetX, sourceOffsetY);
 }
 
 
@@ -6045,12 +6067,79 @@ static unsigned PlanCoreBackdropFilter(CoreBackdropSizeU source, CoreMaterialSiz
     return count;
 }
 
+// Work in the filtered image's pixel grid. Preserve the desktop coordinates
+// of every interior sample. Only the missing strips need new pixels.
+struct BackdropEdgePlan
+{
+    CoreBackdropRect patches[25]{};
+    CoreBackdropAffine samples[25]{};
+    CoreMaterialSizeF size{};
+    unsigned count = 0;
+    float dx = 0, dy = 0;
+};
+static bool BuildBackdropEdges(double l, double t, double r, double b,
+                               double x0, double y0, double xEnd, double yEnd,
+                               unsigned factorX, unsigned factorY, size_t budget,
+                               BackdropEdgePlan& plan, bool smoothCrop)
+{
+    if (!budget || xEnd-x0 < 2 || yEnd-y0 < 2 ||
+        (l >= x0 && t >= y0 && r <= xEnd && b <= yEnd)) return false;
+
+    const double left = std::floor(l) - 1, top = std::floor(t) - 1;
+    const double width = std::ceil(r) + 1 - left, height = std::ceil(b) + 1 - top;
+    if (width > 2048 || height > 2048 || width * height > budget ||
+        std::abs(left) > 16384 || std::abs(top) > 16384) return false;
+
+    // Preserve 1:1 sampling in the interior. Stretch the outermost texels
+    // into the overscan without reflecting a second image of the desktop.
+    struct Axis { float cuts[6], scale[5], origin[5]; };
+    const auto axis = [smoothCrop](double start, double end, double offset, double length, unsigned factor)
+    {
+        Axis a{};
+        // Keep the edge blend within the same 32 physical pixels at 8:1.
+        const double limit = smoothCrop ? std::clamp(32.0 / factor, 1.0, 8.0) : 8.0;
+        const double band = std::clamp(std::floor((end - start) / 3), 1.0, limit);
+        const double lo = start - offset, hi = end - offset;
+        const double before = lo > 0 ? std::clamp(lo, 1.0, band) : 0;
+        const double after = hi < length ? std::clamp(length - hi, 1.0, band) : 0;
+        const double cuts[] = {0, lo, lo + before, hi - after, hi, length};
+        const double uv[] = {start + 0.5, start + (0.5 + before) / 2, start + before,
+                             end - after, end - (0.5 + after) / 2, end - 0.5};
+        for (unsigned i = 0; i < 6; ++i)
+            a.cuts[i] = float(std::clamp(cuts[i], 0.0, length));
+        a.scale[2] = 1;
+        a.origin[2] = float(offset);
+        for (unsigned i : {0u, 1u, 3u, 4u})
+        {
+            if (a.cuts[i] >= a.cuts[i+1]) continue;
+            const double rate = (uv[i+1] - uv[i]) / (cuts[i+1] - cuts[i]);
+            a.scale[i] = float(rate);
+            a.origin[i] = float(uv[i] - rate * cuts[i]);
+        }
+        return a;
+    };
+    const auto x = axis(x0, xEnd, left, width, factorX);
+    const auto y = axis(y0, yEnd, top, height, factorY);
+    plan = {};
+    plan.size = {float(width), float(height)};
+    plan.dx = float(-left);
+    plan.dy = float(-top);
+    for (unsigned j = 0; j < 5; ++j) for (unsigned i = 0; i < 5; ++i)
+    {
+        if (x.cuts[i] >= x.cuts[i+1] || y.cuts[j] >= y.cuts[j+1]) continue;
+        plan.patches[plan.count] = {x.cuts[i], y.cuts[j], x.cuts[i+1], y.cuts[j+1]};
+        plan.samples[plan.count++] = {x.scale[i], 0, 0, y.scale[j], x.origin[i], y.origin[j]};
+    }
+    return plan.count != 0;
+}
+
 // Low-pass minification before warping. Each native linear pass reduces each
 // axis by at most two; a single sample never skips a 23x13 source footprint.
 static void PrefilterCoreBackdrop(CoreBackdropFilteredSource& filtered,
                                    CoreMaterialObservation& observation, const CoreBackdropRequest& request,
                                    const CoreBackdropLiveSource& source, const CoreResourceTag& tag,
-                                   unsigned displayId, CoreMaterialSizeF target, bool linear)
+                                   unsigned displayId, CoreMaterialSizeF target, bool linear,
+                                   const BackdropEdgePlan* edge = nullptr)
 {
     if (!source.ready || !g_coreBackdropPrefilterReady.load(std::memory_order_acquire)) return;
     filtered.stage = L"Interpolation";
@@ -6058,7 +6147,7 @@ static void PrefilterCoreBackdrop(CoreBackdropFilteredSource& filtered,
     filtered.stage = L"Plan";
     CoreBackdropSizeU sizes[kCoreBackdropFilterLevels] = {};
     const unsigned count = PlanCoreBackdropFilter(source.logicalSize, target, sizes, filtered.plannedPixels,
-        source.expanded ? source.grid : 0);
+        (source.expanded || edge) ? source.grid : 0);
     if (auto* trace = g_meshMaterialFrameTrace)
         trace->scratchPixels = std::max(trace->scratchPixels, filtered.plannedPixels);
     if (!count) return;
@@ -6072,7 +6161,7 @@ static void PrefilterCoreBackdrop(CoreBackdropFilteredSource& filtered,
     const bool largeSource = size_t{current.width} * current.height >= kCoreBackdropLargeSourcePixels;
     CoreBackdropTargetState before;
     if (!ReadCoreBackdropTargetState(request.context, before)) return;
-    for (unsigned level = 0; level < count; ++level)
+    for (unsigned level = 0; level < count + unsigned(edge && edge->count); ++level)
     {
         if (!IsCurrentCoreBackdropRequest(request, observation)) { filtered.stage = L"Retired"; return; }
         void* bitmap = nullptr;
@@ -6080,11 +6169,13 @@ static void PrefilterCoreBackdrop(CoreBackdropFilteredSource& filtered,
         // The context has its own target ref; consuming the caller's returned
         // ref does not pop or detach that target.
         CoreBackdropFilteredSource next;
-        const auto logical = sizes[level];
+        const bool extend = level == count;
+        const CoreBackdropSizeU logical = extend
+            ? CoreBackdropSizeU{unsigned(edge->size.width), unsigned(edge->size.height)} : sizes[level];
         // Mode 3 looks up exact requested dimensions. Large intermediate
         // targets are allocated on 64-pixel boundaries, so request that bucket
         // explicitly while keeping the sampled area at the logical extent.
-        const CoreBackdropSizeU storage = largeSource
+        const CoreBackdropSizeU storage = largeSource && !extend
             ? CoreBackdropSizeU{(logical.width + 63u) & ~63u, (logical.height + 63u) & ~63u}
             : logical;
         const CoreMaterialSizeF size{static_cast<float>(storage.width), static_cast<float>(storage.height)};
@@ -6111,8 +6202,8 @@ static void PrefilterCoreBackdrop(CoreBackdropFilteredSource& filtered,
                 // CacheMode 3 may round up to 64 pixels or reuse a larger
                 // surface. Preserve logical sample spacing, not allocation ratios.
                 const size_t area = size_t{actual.width} * actual.height;
-                const bool extent = filtered.sizeReturned && actual.width >= sizes[level].width &&
-                    actual.height >= sizes[level].height && actual.width <= 8192 && actual.height <= 8192;
+                const bool extent = filtered.sizeReturned && actual.width >= logical.width &&
+                    actual.height >= logical.height && actual.width <= 8192 && actual.height <= 8192;
                 if (extent && area <= kCoreBackdropFilterPixels - filtered.pixels &&
                     IsCurrentCoreBackdropRequest(request, observation))
                 {
@@ -6125,10 +6216,16 @@ static void PrefilterCoreBackdrop(CoreBackdropFilteredSource& filtered,
                         // The cleared bucket can be larger than the samples.
                         const CoreBackdropRect rectangle{0, 0, static_cast<float>(logical.width),
                                                           static_cast<float>(logical.height)};
-                        const CoreBackdropRectSpan span{1, &rectangle};
-                        const CoreBackdropAffine sampling{sizes[level].width < current.width ? 2.0f : 1.0f,
-                            0, 0, sizes[level].height < current.height ? 2.0f : 1.0f, 0, 0};
-                        drawing = g_coreBackdropFillBitmap(request.context, input, &span, &sampling);
+                        const CoreBackdropAffine sampling{logical.width < current.width ? 2.0f : 1.0f,
+                            0, 0, logical.height < current.height ? 2.0f : 1.0f, 0, 0};
+                        const unsigned pieces = extend ? edge->count : 1;
+                        for (unsigned i = 0; i < pieces; ++i)
+                        {
+                            const CoreBackdropRectSpan span{1, extend ? &edge->patches[i] : &rectangle};
+                            drawing = g_coreBackdropFillBitmap(request.context, input, &span,
+                                extend ? &edge->samples[i] : &sampling);
+                            if (drawing < 0) break;
+                        }
                         g_coreBackdropPopTransform(request.context, true);
                     }
                     else drawing = transform;
@@ -6153,9 +6250,9 @@ static void PrefilterCoreBackdrop(CoreBackdropFilteredSource& filtered,
         }
         if (bitmap) { g_coreOwnedBitmapDestroyFunction(&bitmap); bitmap = nullptr; }
         if (!usable || !assigned) return;
-        if (sizes[level].width < current.width) filtered.factorX *= 2;
-        if (sizes[level].height < current.height) filtered.factorY *= 2;
-        current = sizes[level];
+        if (!extend && logical.width < current.width) filtered.factorX *= 2;
+        if (!extend && logical.height < current.height) filtered.factorY *= 2;
+        current = logical;
         input = filtered.input;
         ++filtered.levels;
     }
@@ -6168,12 +6265,14 @@ static bool RenderSampledCoreBackdrop(CoreMaterialObservation& observation,
                                      const CoreBackdropRequest& request, void* image,
                                      void* input, const CoreBackdropTargetState& before,
                                      const CoreResourceTag& tag, unsigned displayId,
-                                     CoreMaterialSizeF size, CoreBackdropLiveSource& live)
+                                     CoreMaterialSizeF size, CoreBackdropLiveSource& live,
+                                     const CoreBackdropWarp* treatment = nullptr,
+                                     const BackdropEdgePlan* edge = nullptr)
 {
     CoreBackdropLinearScope options;
     const bool linear = options.Begin(request.context);
     CoreBackdropFilteredSource filtered;
-    if (linear) PrefilterCoreBackdrop(filtered, observation, request, live, tag, displayId, size, true);
+    if (linear) PrefilterCoreBackdrop(filtered, observation, request, live, tag, displayId, size, true, edge);
     CoreBackdropTargetState prepared;
     if (filtered.poisoned || (!options.pushed &&
         (!ReadCoreBackdropTargetState(request.context, prepared) || !CoreBackdropTargetRestored(before, prepared))))
@@ -6181,7 +6280,7 @@ static bool RenderSampledCoreBackdrop(CoreMaterialObservation& observation,
         g_coreBackdropRenderReady.store(false, std::memory_order_release);
         return false;
     }
-    if (!linear || (!filtered.ready &&
+    if (!linear || (treatment && (!filtered.ready || filtered.factorX != live.grid || filtered.factorY != live.grid)) || (!filtered.ready &&
         (live.logicalSize.width > size.width * 2 || live.logicalSize.height > size.height * 2)))
     {
         options.Close();
@@ -6211,7 +6310,8 @@ static bool RenderSampledCoreBackdrop(CoreMaterialObservation& observation,
         sampling.m12 /= filtered.factorY; sampling.m22 /= filtered.factorY; sampling.dy /= filtered.factorY;
     }
     CoreBackdropWarp warp;
-    BuildCoreBackdropWarp(warp, request, image, live, size, filtered.ready ? &sampledExtent : nullptr);
+    if (treatment) warp = *treatment;
+    else BuildCoreBackdropWarp(warp, request, image, live, size, filtered.ready ? &sampledExtent : nullptr);
     const unsigned count = warp.ready ? kCoreBackdropWarpTiles : 1;
     if (!IsCurrentCoreBackdropRequest(request, observation)) return false;
 
@@ -6254,7 +6354,7 @@ static bool RenderSampledCoreBackdrop(CoreMaterialObservation& observation,
             PrepareCoreBackdropBitmapMetadata(input, size, &allocated);
     }
     if (bitmap) g_coreOwnedBitmapDestroyFunction(&bitmap);
-    if (push < 0 || pop < 0 || !restored || (push >= 0 && (!created || drawing < 0)))
+    if (pop < 0 || !restored || (!treatment && (push < 0 || !created || drawing < 0)))
         g_coreBackdropRenderReady.store(false, std::memory_order_release);
     const auto now = GetTickCount64();
     auto last = g_coreBackdropCoordinatesLogAt.load(std::memory_order_relaxed);
@@ -6270,7 +6370,7 @@ static bool RenderSampledCoreBackdrop(CoreMaterialObservation& observation,
                g_coreMeshFrame->blurDrag, g_coreMeshFrame->blurOrigin.valid,
                live.expanded && g_coreMeshFrame->blurSync && bound && warp.ready,
                g_coreMeshFrame->blurDeltaX, g_coreMeshFrame->blurDeltaY,
-               live.expanded ? live.grid : 0, size.width, size.height);
+               (live.expanded || treatment) ? live.grid : 0, size.width, size.height);
     return bound && IsCurrentCoreBackdropRequest(request, observation);
 }
 
@@ -6456,8 +6556,136 @@ static long __cdecl CoreBviValidationHook(void* context, const void* bounds, voi
     return result;
 }
 
-// A system treatment may supply a cached bitmap without a live backdrop request.
-// Observe only the selected surface and leave the returned input untouched.
+// Explorer's transient material can supply a cached, inset desktop bitmap.
+// Its texture origin differs from both the window origin and the shadow padding.
+static const wchar_t* PlanCoreTreatment(CoreBackdropWarp& warp, BackdropEdgePlan& edge,
+                                        CoreBackdropLiveSource& source, CoreMaterialSizeF& target,
+                                        const CoreBackdropRequest& request, const CoreMeshFrame& frame,
+                                        const CoreMaterialInputMetadata& metadata, const float (&draw)[16])
+{
+    const auto& m = metadata.transform;
+    const auto& b = metadata.bounds;
+    for (float value : m) if (!std::isfinite(value)) return L"InvalidUV";
+    for (float value : b) if (!std::isfinite(value)) return L"InvalidBounds";
+    for (float value : draw) if (!std::isfinite(value)) return L"InvalidDraw";
+    if (!metadata.readable || !frame.ready || frame.image != request.image || frame.epoch != request.epoch ||
+        !source.size.width || !source.size.height || source.size.width > 8192 || source.size.height > 8192 ||
+        !std::isfinite(request.size.width) || !std::isfinite(request.size.height) ||
+        request.size.width < 64 || request.size.height < 64 || request.size.width > 8192 || request.size.height > 8192)
+        return L"Geometry";
+    if (m[0] <= 0 || m[4] <= 0 || m[1] || m[2] || m[3] || m[5] || m[8] != 1 ||
+        draw[1] || draw[2] || draw[3] || draw[4] || draw[6] || draw[7] || draw[8] ||
+        draw[9] || draw[11] || draw[14] || draw[10] != 1 || draw[15] != 1) return L"Transform";
+
+    // During a snap the previous allocation can survive a change of window size.
+    // Accept only an unscaled, full-window treatment with matching UV and bounds.
+    const auto axis = [](double extent, double scale, double offset, const float* coords,
+                         double lo, double hi, double uv, double translation, unsigned storage) {
+        const double length = 1.0 / uv;
+        const double inset = -translation * length;
+        const double opposite = extent - length - inset;
+        return std::abs(scale - 1) <= 0.0001 && std::abs(offset - coords[1]) <= 0.5 &&
+               std::abs(coords[kCoreMeshSide-2] - coords[1] - extent) <= 1 &&
+               std::abs(hi - lo - extent) <= 1 && std::abs(lo + inset) <= 0.5 &&
+               inset >= -0.5 && inset <= 32 && opposite >= -0.5 && opposite <= 32 &&
+               length >= 32 && length <= storage + 0.5 && std::abs(length - std::round(length)) <= 0.1;
+    };
+    if (!axis(request.size.width, draw[0], draw[12], frame.columns, b[0], b[2], m[0], m[6], source.size.width) ||
+        !axis(request.size.height, draw[5], draw[13], frame.rows, b[1], b[3], m[4], m[7], source.size.height))
+        return L"DifferentView";
+
+    const unsigned grid = std::max(request.size.width, request.size.height) > 4096 ? 16 : 8;
+    source.grid = grid;
+    const auto extent = [grid](float size) {
+        return std::max(64.0f, std::ceil(size / (grid * kCoreBackdropWarpSide)) * kCoreBackdropWarpSide);
+    };
+    target = {extent(request.size.width), extent(request.size.height)};
+    // Keep only complete low-pass cells. A partial cell can read unused texture padding.
+    source.logicalSize = {unsigned(std::round(1.0 / m[0])) / grid * grid,
+                          unsigned(std::round(1.0 / m[4])) / grid * grid};
+    source.useful = {float(source.logicalSize.width), float(source.logicalSize.height)};
+    const CoreMaterialSizeF pixels{source.useful.width / grid, source.useful.height / grid};
+    MapCoreBackdropPatches(warp, request, &frame, draw, target, pixels, 1.0 / grid, 1.0 / grid,
+                           m[6] / m[0], m[7] / m[4]);
+    if (!warp.ready || warp.outsideSamples == kCoreBackdropWarpTiles) return L"Mapping";
+    double left = 1e30, top = 1e30, right = -1e30, bottom = -1e30;
+    for (unsigned i = 0; i < kCoreBackdropWarpTiles; ++i)
+    {
+        const auto& rect = warp.rectangles[i];
+        const auto& s = warp.sampling[i];
+        for (double u : {rect.left, rect.right}) for (double v : {rect.top, rect.bottom})
+        {
+            const double x = s.m11*u + s.m21*v + s.dx, y = s.m12*u + s.m22*v + s.dy;
+            left = std::min(left, x); top = std::min(top, y);
+            right = std::max(right, x); bottom = std::max(bottom, y);
+        }
+    }
+    if (left < 0 || top < 0 || right > pixels.width || bottom > pixels.height)
+    {
+        if (!BuildBackdropEdges(left, top, right, bottom, 0, 0, pixels.width, pixels.height,
+                                grid, grid, kCoreBackdropFilterPixels, edge, true)) return L"Coverage";
+        for (auto& sample : warp.sampling) { sample.dx += edge.dx; sample.dy += edge.dy; }
+    }
+    return nullptr;
+}
+
+static const wchar_t* WarpCoreWindowTreatment(CoreMaterialObservation& observation, CoreMeshFrame& frame,
+                                               void* context, CoreMaterialSizeF size, void* output,
+                                               const CoreMaterialInputMetadata& metadata)
+{
+    if (!g_coreBackdropRenderReady.load(std::memory_order_acquire) || frame.treatmentPasses ||
+        !g_coreOwnedInputAssignFunction || !g_coreForegroundTransparent || observation.drawContext != context ||
+        (observation.bridgeContext && observation.bridgeContext != context)) return L"Context";
+    CoreBackdropRequest request{&observation, context, frame.image, frame.epoch, size};
+    struct Restore
+    {
+        CoreMaterialObservation& observation;
+        void* previous;
+        ~Restore() { observation.bridgeContext = previous; g_coreBackdropBridgeInCall = false; }
+    } restore{observation, observation.bridgeContext};
+    observation.bridgeContext = context;
+    g_coreBackdropBridgeInCall = true;
+    if (!IsCurrentCoreBackdropRequest(request, observation)) return L"Request";
+
+    float draw[16]{};
+    if (!ReadCoreBackdropDrawTransform(context, draw)) return L"Draw";
+    CoreBackdropLiveSource source;
+    if (g_coreBackdropBitmapSize(output, &source.size) != &source.size) return L"Storage";
+    CoreMaterialSizeF target{};
+    CoreBackdropWarp warp;
+    BackdropEdgePlan edge;
+    if (auto* why = PlanCoreTreatment(warp, edge, source, target, request, frame, metadata, draw)) return why;
+    CoreBackdropTargetState before;
+    if (!ReadCoreBackdropTargetState(context, before) || !ClaimCoreBackdropRender(request)) return L"Target";
+    ++frame.treatmentPasses;
+
+    CoreBackdropFilteredSource replacement;
+    if (g_coreForegroundInputConstruct(source.input) != source.input) return L"Source";
+    source.initialized = true;
+    if (g_coreOwnedInputAssignFunction(source.input, output) != source.input ||
+        ReadPointerMember(source.input, 8) != ReadPointerMember(output, 8)) return L"Copy";
+    if (g_coreForegroundInputConstruct(replacement.input) != replacement.input) return L"Scratch";
+    replacement.initialized = true;
+    if (g_coreForegroundTransparent(context, &request.size, replacement.input) < 0 ||
+        !ReadCoreMaterialInputMetadata(replacement.input).readable ||
+        !IsCurrentCoreBackdropRequest(request, observation)) return L"Init";
+    source.ready = true;
+    unsigned displayId = 0;
+    std::memcpy(&displayId, before.targetInfo + 8, sizeof(displayId));
+    const CoreResourceTag tag{reinterpret_cast<void*>(g_coreMaterialModuleBase + 0x357660), 0x19, 0};
+    auto* trace = g_meshMaterialFrameTrace;
+    if (trace) trace->sourcePixels = std::max(trace->sourcePixels, size_t{source.size.width} * source.size.height);
+    if (!RenderSampledCoreBackdrop(observation, request, nullptr, replacement.input, before,
+                                    tag, displayId, target, source, &warp, &edge) ||
+        !IsCurrentCoreBackdropRequest(request, observation)) return L"Filter";
+    // Preserve native sampling properties. The cache and all prior graph
+    // inputs remain unmodified. Both temporary references die before return.
+    std::memcpy(replacement.input + 0x64, &metadata.flags, sizeof(metadata.flags));
+    if (g_coreOwnedInputAssignFunction(output, replacement.input) != output) return L"Assign";
+    if (trace) ++trace->acrylic.corrected;
+    return edge.count ? L"WarpedEdges" : L"Warped";
+}
+
 static long __cdecl CoreTreatmentInputHook(void* context, const void* size, void* output)
 {
     const long result = g_coreTreatmentInputOriginal(context, size, output);
@@ -6466,13 +6694,15 @@ static long __cdecl CoreTreatmentInputHook(void* context, const void* size, void
         g_coreMaterialRealizeDepth != 1 || g_unloading.load(std::memory_order_acquire)) return result;
 
     ++trace->treatments;
+    ++trace->acrylic.cached;
+    trace->acrylic.lastStage = L"Native";
     CoreMaterialSizeF extent{};
     if (IsReadableMemory(size, sizeof(extent))) std::memcpy(&extent, size, sizeof(extent));
     auto* sample = trace->acrylic.Record(extent);
     if (!sample) return result;
     sample->aborted += result == E_ABORT;
     auto* observation = CurrentCoreMaterialObservation();
-    const auto* frame = g_coreMeshFrame;
+    auto* frame = g_coreMeshFrame;
     if (result < 0 || !output || !observation || observation->drawContext != context ||
         !frame || !frame->ready || frame->image != g_coreMaterialCurrentImage ||
         frame->epoch != observation->bridgeEpoch) return result;
@@ -6480,8 +6710,19 @@ static long __cdecl CoreTreatmentInputHook(void* context, const void* size, void
     const auto* bytes = static_cast<const BYTE*>(output);
     if (!metadata.readable || bytes[0x10] || bytes[0x2D] || !ReadPointerMember(output, 8)) return result;
     ++sample->ready;
+    ++trace->acrylic.cachedReady;
 
     auto& material = CurrentMeshMaterial();
+    const auto key = material.explorerTreatmentKey.load(std::memory_order_acquire);
+    if (key && key == material.targetKey.load(std::memory_order_acquire) &&
+        frame->epoch == material.targetEpoch.load(std::memory_order_acquire) &&
+        frame->image == material.sourceImage.load(std::memory_order_acquire) &&
+        !trace->screen && !frame->treatmentPasses)
+    {
+        const auto count = trace->acrylic.corrected;
+        trace->acrylic.lastStage = WarpCoreWindowTreatment(*observation, *frame, context, extent, output, metadata);
+        sample->rendered += trace->acrylic.corrected != count;
+    }
     const auto now = GetTickCount64();
     auto last = material.materialLogAt.load(std::memory_order_relaxed);
     if ((!last || now - last >= 1000 || material.materialLoggedEpoch.load(std::memory_order_relaxed) != frame->epoch) &&
@@ -6493,10 +6734,10 @@ static long __cdecl CoreTreatmentInputHook(void* context, const void* size, void
         const auto* m = metadata.transform;
         const auto* b = metadata.bounds;
         Wh_Log(L"MESH ACRYLIC MAP: HWND=%p logical=%.1fx%.1f draw=%d scale=(%.4f,%.4f) "
-               L"local=(%.1f,%.1f) bounds=(%.1f,%.1f,%.1f,%.1f) uv=(%.6f,%.6f,%.6f,%.6f,%.6f,%.6f)",
+               L"local=(%.1f,%.1f) bounds=(%.1f,%.1f,%.1f,%.1f) uv=(%.6f,%.6f,%.6f,%.6f,%.6f,%.6f) stage=%s",
                material.targetHwnd.load(std::memory_order_acquire), extent.width, extent.height,
                mapped, draw[0], draw[5], draw[12] - frame->columns[1], draw[13] - frame->rows[1],
-               b[0], b[1], b[2], b[3], m[0], m[1], m[3], m[4], m[6], m[7]);
+               b[0], b[1], b[2], b[3], m[0], m[1], m[3], m[4], m[6], m[7], trace->acrylic.lastStage);
     }
     return result;
 }
@@ -6901,7 +7142,7 @@ static void InitializeCoreMaterialBridge()
         IsReadableMemory(reinterpret_cast<void*>(g_coreTreatmentInputFunction), sizeof(treatmentPrefix)) &&
         !std::memcmp(reinterpret_cast<void*>(g_coreTreatmentInputFunction), treatmentPrefix, sizeof(treatmentPrefix)) &&
         WindhawkUtils::SetFunctionHook(g_coreTreatmentInputFunction, CoreTreatmentInputHook, &g_coreTreatmentInputOriginal);
-    Wh_Log(L"MESH ACRYLIC OBSERVER: ready=%d readOnly=1", treatmentReady);
+    Wh_Log(L"MESH ACRYLIC OBSERVER: ready=%d path=23H2 explorerWarp=1", treatmentReady);
     Wh_Log(L"MESH MATERIAL BRIDGE: %s hooks=%u leafHooks=0", ready ? L"ready" : L"unavailable; using Affine",
            ready ? (treatmentReady ? 6u : 5u) : 0u);
 }
@@ -8071,6 +8312,7 @@ static bool InitializeMesh25SourceObserver()
 }
 
 CoreMaterialInput_t g_mesh25BviValidationOriginal = nullptr;
+CoreMaterialInput_t g_mesh25TreatmentInputOriginal = nullptr;
 CoreDrawVisualTree_t g_mesh25DrawVisualTreeOriginal = nullptr;
 CoreBackdropEffectInput_t g_mesh25EffectInputOriginal = nullptr;
 CoreBackdropRealization_t g_mesh25BackdropValid = nullptr;
@@ -8771,16 +9013,7 @@ static bool DrawMesh25BackdropBitmap(Mesh25MaterialScope& scope, const CoreResou
     return result;
 }
 
-// Work in the filtered image's pixel grid. Preserve the desktop coordinates
-// of every interior sample. Only the missing strips need new pixels.
-struct Mesh25EdgePlan
-{
-    CoreBackdropRect patches[25]{};
-    CoreBackdropAffine samples[25]{};
-    CoreMaterialSizeF size{};
-    unsigned count = 0;
-    float dx = 0, dy = 0;
-};
+using Mesh25EdgePlan = BackdropEdgePlan;
 
 static bool PlanMesh25Edges(Mesh25BackdropWarp& warp, const CoreMaterialInputMetadata& metadata,
                             unsigned factorX, unsigned factorY, bool filtered, size_t budget,
@@ -8813,55 +9046,8 @@ static bool PlanMesh25Edges(Mesh25BackdropWarp& warp, const CoreMaterialInputMet
     // A ceil-sized filter target may end in a partially sampled texel.
     // Keep that texel out of the donor strip, especially at fractional DPI.
     const double xEnd = x0 + std::floor(x1-x0), yEnd = y0 + std::floor(y1-y0);
-    if (!budget || xEnd-x0 < 2 || yEnd-y0 < 2 ||
-        (l >= x0 && t >= y0 && r <= xEnd && b <= yEnd)) return false;
-
-    const double left = std::floor(l) - 1, top = std::floor(t) - 1;
-    const double width = std::ceil(r) + 1 - left, height = std::ceil(b) + 1 - top;
-    if (width > 2048 || height > 2048 || width * height > budget ||
-        std::abs(left) > 16384 || std::abs(top) > 16384) return false;
-
-    // Preserve 1:1 sampling in the interior. Stretch the outermost texels
-    // into the overscan without reflecting a second image of the desktop.
-    struct Axis { float cuts[6], scale[5], origin[5]; };
-    const auto axis = [smoothCrop](double start, double end, double offset, double length, unsigned factor)
-    {
-        Axis a{};
-        // Keep the edge blend within the same 32 physical pixels at 8:1.
-        const double limit = smoothCrop ? std::clamp(32.0 / factor, 1.0, 8.0) : 8.0;
-        const double band = std::clamp(std::floor((end - start) / 3), 1.0, limit);
-        const double lo = start - offset, hi = end - offset;
-        const double before = lo > 0 ? std::clamp(lo, 1.0, band) : 0;
-        const double after = hi < length ? std::clamp(length - hi, 1.0, band) : 0;
-        const double cuts[] = {0, lo, lo + before, hi - after, hi, length};
-        const double uv[] = {start + 0.5, start + (0.5 + before) / 2, start + before,
-                             end - after, end - (0.5 + after) / 2, end - 0.5};
-        for (unsigned i = 0; i < 6; ++i)
-            a.cuts[i] = float(std::clamp(cuts[i], 0.0, length));
-        a.scale[2] = 1;
-        a.origin[2] = float(offset);
-        for (unsigned i : {0u, 1u, 3u, 4u})
-        {
-            if (a.cuts[i] >= a.cuts[i+1]) continue;
-            const double rate = (uv[i+1] - uv[i]) / (cuts[i+1] - cuts[i]);
-            a.scale[i] = float(rate);
-            a.origin[i] = float(uv[i] - rate * cuts[i]);
-        }
-        return a;
-    };
-    const auto x = axis(x0, xEnd, left, width, factorX);
-    const auto y = axis(y0, yEnd, top, height, factorY);
-    plan = {};
-    plan.size = {float(width), float(height)};
-    plan.dx = float(-left);
-    plan.dy = float(-top);
-    for (unsigned j = 0; j < 5; ++j) for (unsigned i = 0; i < 5; ++i)
-    {
-        if (x.cuts[i] >= x.cuts[i+1] || y.cuts[j] >= y.cuts[j+1]) continue;
-        plan.patches[plan.count] = {x.cuts[i], y.cuts[j], x.cuts[i+1], y.cuts[j+1]};
-        plan.samples[plan.count++] = {x.scale[i], 0, 0, y.scale[j], x.origin[i], y.origin[j]};
-    }
-    return plan.count != 0;
+    return BuildBackdropEdges(l, t, r, b, x0, y0, xEnd, yEnd,
+                              factorX, factorY, budget, plan, smoothCrop);
 }
 
 static bool TryRenderMesh25Backdrop(Mesh25MaterialScope& scope, void* captured, void* desktop,
@@ -9079,6 +9265,58 @@ struct Mesh25InputDomain
         if (installed) { scope.directInput = false; scope.graphContext = nullptr; scope.graphSize = {}; }
     }
 };
+
+// A cached treatment may be consumed on paints with no direct desktop input.
+// Count those paints separately before changing how the modern graph is drawn.
+static long __cdecl Mesh25TreatmentInputHook(void* context, const void* size, void* output)
+{
+    const long result = g_mesh25TreatmentInputOriginal(context, size, output);
+    auto* trace = g_meshMaterialFrameTrace;
+    auto* scope = g_mesh25MaterialScope;
+    if (!trace || !trace->acrylic.samples || !scope || g_mesh25MaterialInCall || !context ||
+        !IsMesh25MaterialCurrent(*scope) ||
+        scope->key != CurrentMeshMaterial().explorerTreatmentKey.load(std::memory_order_acquire)) return result;
+
+    auto& cache = trace->acrylic;
+    ++cache.cached;
+    if (scope->context != context)
+    {
+        cache.lastStage = L"OtherContext";
+        return result;
+    }
+    cache.lastStage = L"Native";
+    if (result < 0 || !output || !IsReadableMemory(size, sizeof(CoreMaterialSizeF))) return result;
+    const auto metadata = ReadCoreMaterialInputMetadata(output);
+    const auto* bytes = static_cast<const BYTE*>(output);
+    if (!metadata.readable || bytes[0x10] || bytes[0x2D] || !ReadPointerMember(output, 8)) return result;
+    ++cache.cachedReady;
+    auto* frame = scope->frame;
+    cache.lastStage = L"NoMesh";
+    if (!frame || !frame->ready || frame->image != scope->image || frame->epoch != scope->epoch) return result;
+    cache.lastStage = scope->bound ? L"DirectThenCache" : L"Cached";
+    struct LastMap { ULONGLONG epoch, time; };
+    thread_local LastMap maps[MAX_ANIMATION_SLOTS]{};
+    auto& last = maps[g_meshLaneIndex];
+    const auto now = GetTickCount64();
+    if (last.epoch != scope->epoch || now - last.time >= 1000)
+    {
+        last = {scope->epoch, now};
+        CoreMaterialSizeF extent{};
+        std::memcpy(&extent, size, sizeof(extent));
+        float draw[16]{};
+        const bool mapped = ReadMesh25DrawTransform(context, draw);
+        const auto* m = metadata.transform;
+        const auto* b = metadata.bounds;
+        Wh_Log(L"MESH ACRYLIC MAP: HWND=%p logical=%.1fx%.1f draw=%d scale=(%.4f,%.4f) "
+               L"local=(%.1f,%.1f) bounds=(%.1f,%.1f,%.1f,%.1f) uv=(%.6f,%.6f,%.6f,%.6f,%.6f,%.6f) "
+               L"stage=%s graph=%d validated=%d",
+               CurrentMeshMaterial().targetHwnd.load(std::memory_order_acquire), extent.width, extent.height,
+               mapped, draw[0], draw[5], draw[12] - frame->columns[1], draw[13] - frame->rows[1],
+               b[0], b[1], b[2], b[3], m[0], m[1], m[3], m[4], m[6], m[7],
+               cache.lastStage, scope->graphContext == context, scope->validatedTree);
+    }
+    return result;
+}
 
 static void* __cdecl Mesh25EffectInputHook(void* image, void* output)
 {
@@ -9500,6 +9738,7 @@ static long __cdecl Mesh25TargetUpdateHook(void* self, const void* rect, int str
 
     MeshMaterialCaptureTrace trace(materialState.targetHwnd.load(std::memory_order_acquire), epoch, true);
     trace.frame.targetUpdates = 1;
+    trace.frame.acrylic.samples = key == materialState.transientKey.load(std::memory_order_acquire);
     g_mesh25MaterialScope = &scope;
     const long result = WithMesh25BackdropFrame(image, scope, paint);
     g_mesh25MaterialScope = nullptr;
@@ -9530,10 +9769,16 @@ static bool InitializeMesh25AcrylicBridge()
     HMODULE core = GetModuleHandleW(L"dwmcore.dll");
     const auto base = reinterpret_cast<uintptr_t>(core);
     CoreMaterialInput_t validate = nullptr;
+    CoreMaterialInput_t treatment = nullptr;
     CoreDrawVisualTree_t draw = nullptr;
     CoreBackdropEffectInput_t generate = nullptr;
     Mesh25TargetUpdate_t updateTarget = nullptr;
     const WindhawkUtils::SYMBOL_HOOK dwmcoreDllAcrylicHooks[] = {
+        {{L"public: long __cdecl CDrawingContext::GetWindowBackgroundTreatmentEffectInput("
+           L"struct D2D_SIZE_F const &,struct EffectInput *)const",
+          L"public: long __cdecl CDrawingContext::GetWindowBackgroundTreatmentEffectInput("
+           L"struct D2D_SIZE_F const &,struct EffectInput *)const "},
+         &treatment, nullptr, true},
         {{L"public: long __cdecl CCachedVisualImage::CCachedTarget::Update("
            L"class TMilRect_<float,struct D2D_RECT_F,struct D3D_RECT_F,struct D2D_POINTANDSIZE_F,"
            L"struct RectUniqueness::NotNeeded> const &,enum MilStretch::Enum,class RenderTargetInfo const &)"},
@@ -9628,6 +9873,13 @@ static bool InitializeMesh25AcrylicBridge()
         WindhawkUtils::SetFunctionHook(validate, Mesh25BviValidationHook, &g_mesh25BviValidationOriginal) &&
         WindhawkUtils::SetFunctionHook(generate, Mesh25EffectInputHook, &g_mesh25EffectInputOriginal);
     if (ready) InitializeMesh25BackdropRenderer();
+    HMODULE owner = nullptr;
+    const bool treatmentReady = ready && treatment && treatment != validate &&
+        g_mesh25BackdropRenderReady.load(std::memory_order_acquire) &&
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCWSTR>(treatment), &owner) && owner == core &&
+        WindhawkUtils::SetFunctionHook(treatment, Mesh25TreatmentInputHook, &g_mesh25TreatmentInputOriginal);
+    Wh_Log(L"MESH ACRYLIC OBSERVER: ready=%d path=24H2+ readOnly=1", treatmentReady);
     if (ready && g_meshDesktopCropOnly && g_mesh25BackdropRenderReady.load(std::memory_order_acquire))
     {
         const bool verified = VerifyMesh25TargetUpdate(base, g_meshNativeProfile->revision,
@@ -10352,8 +10604,13 @@ static long InitializeNativeMeshVertices(void* mesh, bool floatCoordinates, int 
     return UploadNativeMeshVertices(mesh, floatCoordinates, control, width, height, padding, captureKey);
 }
 
-// System treatments are cached independently of the mesh. Keep their direct
-// inputs native. Live acrylic graphs can still opt into sampling at draw time.
+static bool IsExplorerFolderWindow(HWND hwnd)
+{
+    wchar_t name[64]{};
+    return GetClassNameW(hwnd, name, ARRAYSIZE(name)) &&
+           (!lstrcmpiW(name, L"CabinetWClass") || !lstrcmpiW(name, L"ExploreWClass"));
+}
+
 static void SelectNativeMeshMaterial(void* image, void* sourceProxy, HWND hwnd, bool modern)
 {
     int material = -1;
@@ -10362,10 +10619,12 @@ static void SelectNativeMeshMaterial(void* image, void* sourceProxy, HWND hwnd, 
         material = -1;
     const bool cropOnly = modern && g_meshDesktopCropOnly;
     const bool transient = material == DWMSBT_TRANSIENTWINDOW;
-    const bool refreshOnDraw = (modern && transient) || (cropOnly && material == DWMSBT_NONE);
-    SetCoreMaterialTarget(image, sourceProxy, hwnd, modern, transient, refreshOnDraw);
+    const bool explorer = transient && IsExplorerFolderWindow(hwnd);
+    const bool warp = !modern && explorer && g_coreTreatmentInputOriginal;
+    const bool refreshOnDraw = warp || (modern && transient) || (cropOnly && material == DWMSBT_NONE);
+    SetCoreMaterialTarget(image, sourceProxy, hwnd, modern, transient, refreshOnDraw, explorer);
     Wh_Log(L"MESH MATERIAL SYNC: HWND=%p systemBackdrop=%d mode=%s refreshOnDraw=%d", hwnd, material,
-           transient ? (modern ? L"transient-desktop" : L"native-treatment") :
+           transient ? (modern ? L"transient-desktop" : warp ? L"explorer-treatment" : L"native-treatment") :
            refreshOnDraw ? L"desktop-crop" : L"live-graph", refreshOnDraw);
 }
 
@@ -13702,11 +13961,9 @@ static bool InspectMeshWindowMaterial(HWND hwnd)
         ? g_dwmGetWindowAttribute(hwnd, DWMWA_USE_HOSTBACKDROPBRUSH, &host, sizeof(host)) : E_NOTIMPL;
     // The accent query can be unavailable across processes. Explorer with
     // the automatic system backdrop still has to supply a live blur graph.
-    wchar_t className[64]{};
     const bool explorerBlur = !g_meshNativeProfile && backdropResult >= 0 &&
         (backdrop == DWMSBT_AUTO || backdrop == DWMSBT_NONE) &&
-        (!accentRead || accent.state == 3) && GetClassNameW(hwnd, className, ARRAYSIZE(className)) &&
-        (!lstrcmpiW(className, L"CabinetWClass") || !lstrcmpiW(className, L"ExploreWClass"));
+        (!accentRead || accent.state == 3) && IsExplorerFolderWindow(hwnd);
     Wh_Log(L"MESH WINDOW MATERIAL: HWND=%p accentRead=%d accent=%d accentFlags=0x%X "
            L"systemBackdrop=%d backdropResult=0x%08X hostBackdrop=%d hostResult=0x%08X readOnly=1 explorerBlur=%d",
            hwnd, accentRead, accentRead ? accent.state : -1, accentRead ? accent.flags : 0,
